@@ -17,13 +17,13 @@ Wire format (HTTP/1.1 keep-alive, one request per utterance):
                       {"text", "lang", "dropped" (reason or null),
                        "translation", "tgt_lang",
                        "stt_ms", "llm_ms", "tts_ms", "vc_ms" (null if no RVC)},
-                    then mono float32 LE samples at tts.sample_rate
+                    then mono float32 LE samples at TTS_SAMPLE_RATE
                     (none if dropped, empty translation or speak=0)
     POST /stt    body: mono float32 LE samples at 16 kHz
                  -> JSON {"text", "lang", "server_ms"}
     POST /tts    body: JSON {"text", "lang", "speed_factor",
                              "voice_reference", "voice_reference_text"}
-                 -> mono float32 LE samples at tts.sample_rate;
+                 -> mono float32 LE samples at TTS_SAMPLE_RATE;
                     headers X-TTS-Ms, X-VC-Ms (only if RVC ran)
     Errors: non-2xx status with a JSON {"error": "..."} body.
 
@@ -44,6 +44,7 @@ import numpy as np
 import requests
 
 from src.stt_transcriber import Transcriber
+from src.utils import TTS_SAMPLE_RATE
 
 logger = logging.getLogger("live-translation.remote")
 
@@ -123,7 +124,7 @@ class RemoteVoice:
     """TTS + optional RVC on the server, returned as one audio block."""
 
     def __init__(self, cfg, session: RemoteSession):
-        self.sample_rate = cfg.tts.sample_rate
+        self.sample_rate = TTS_SAMPLE_RATE
         self.session = session
 
     def load(self) -> None:
@@ -132,7 +133,7 @@ class RemoteVoice:
             raise RemoteError(f"inference server {self.session.url} has no TTS loaded")
         if info.get("sample_rate") != self.sample_rate:
             raise RemoteError(
-                f"tts.sample_rate mismatch: server {info.get('sample_rate')} Hz, "
+                f"TTS sample rate mismatch: server {info.get('sample_rate')} Hz, "
                 f"local {self.sample_rate} Hz (AudioPlayer is opened at the local rate)"
             )
         logger.info("Remote TTS ready: %s%s at %s", info["tts"],
@@ -141,7 +142,7 @@ class RemoteVoice:
     def synthesize(self, text: str, lang: str, reference_wav: str, reference_text: str = "",
                    speed_factor: float = 1.0) -> Tuple[np.ndarray, Optional[float]]:
         """
-        Returns (audio at tts.sample_rate, seconds the server spent in RVC or
+        Returns (audio at TTS_SAMPLE_RATE, seconds the server spent in RVC or
         None if RVC did not run) - the caller uses the latter to split the
         TTS and VC columns of the latency log.
         """
@@ -179,7 +180,7 @@ class RemotePipeline:
     """STT -> translation -> TTS -> RVC on the server in one request per utterance."""
 
     def __init__(self, cfg, session: RemoteSession):
-        self.sample_rate = cfg.tts.sample_rate
+        self.sample_rate = TTS_SAMPLE_RATE
         self.session = session
 
     def load(self, speaking: bool) -> None:
@@ -190,7 +191,7 @@ class RemotePipeline:
             raise RemoteError(f"inference server {self.session.url} has no TTS loaded")
         if speaking and info.get("sample_rate") != self.sample_rate:
             raise RemoteError(
-                f"tts.sample_rate mismatch: server {info.get('sample_rate')} Hz, "
+                f"TTS sample rate mismatch: server {info.get('sample_rate')} Hz, "
                 f"local {self.sample_rate} Hz (AudioPlayer is opened at the local rate)"
             )
         logger.info("Remote pipeline ready at %s: STT %s -> %s -> %s%s", self.session.url,

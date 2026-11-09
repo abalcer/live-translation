@@ -38,7 +38,7 @@ Common options:
     --lang CODE        language hint, used by XTTSv2 (default: ru, or en with --translate)
     --engine NAME      f5_tts | xtts_v2  (default: config tts.engine)
     --nfe-step N       F5-TTS denoising steps override (quality/speed knob)
-    --speed X          speaking rate override
+    --speed X          F5-TTS speaking rate override
     --per-line         synthesize each non-empty line separately
     --no-vc            skip RVC voice conversion even if tts.voice_conversion.enabled
     --out PATH         output WAV path (default: logs/tts_test_<ts>.wav)
@@ -60,7 +60,7 @@ import soundfile as sf
 
 from src.tts_cloner import VoiceCloner
 from src.voice_converter import VoiceConverter
-from src.utils import load_config, setup_logging
+from src.utils import TTS_SAMPLE_RATE, load_config, setup_logging
 
 
 def read_input_text(args) -> str:
@@ -106,9 +106,9 @@ def build_cloner(cfg, args) -> VoiceCloner:
     if args.engine:
         cfg.tts.engine = args.engine
     if args.nfe_step is not None:
-        cfg.tts.nfe_step = args.nfe_step
+        cfg.tts.f5_tts.nfe_step = args.nfe_step
     if args.speed is not None:
-        cfg.tts.speed = args.speed
+        cfg.tts.f5_tts.speed = args.speed
 
     transcribe_fn = None
     ref_txt_sidecar = Path(resolve_reference(cfg, args.ref)).with_suffix(".txt")
@@ -196,7 +196,7 @@ def main() -> None:
     p.add_argument("--lang", help="Language hint for XTTSv2 (default: ru, or en with --translate).")
     p.add_argument("--engine", choices=["f5_tts", "xtts_v2"], help="Override tts.engine.")
     p.add_argument("--nfe-step", type=int, help="Override F5-TTS nfe_step.")
-    p.add_argument("--speed", type=float, help="Override tts.speed.")
+    p.add_argument("--speed", type=float, help="Override tts.f5_tts.speed.")
     p.add_argument("--per-line", action="store_true", help="Synthesize each line separately.")
     p.add_argument("--no-vc", action="store_true",
                    help="Skip RVC voice conversion even if tts.voice_conversion.enabled.")
@@ -223,9 +223,9 @@ def main() -> None:
         print(f"  en : {text}\n")
 
     lang = args.lang or ("en" if args.translate else "ru")
-    sample_rate = cfg.tts.sample_rate
+    sample_rate = TTS_SAMPLE_RATE
     print(f"engine={cfg.tts.engine}  ref={ref}  lang={lang}  "
-          f"nfe_step={cfg.tts.nfe_step}  speed={cfg.tts.speed}")
+          f"nfe_step={cfg.tts.f5_tts.nfe_step}  speed={cfg.tts.f5_tts.speed}")
     print(f"text to speak: {len(text)} chars\n")
 
     cloner = build_cloner(cfg, args)
@@ -255,7 +255,7 @@ def main() -> None:
         print(f"\ntotal: {total:.2f}s synth for {audio_dur:.2f}s audio  (not saved)")
     else:
         out_path = Path(args.out) if args.out else Path(
-            cfg.paths.logs_dir) / f"tts_test_{time.strftime('%Y%m%d_%H%M%S')}.wav"
+            "logs") / f"tts_test_{time.strftime('%Y%m%d_%H%M%S')}.wav"
         out_path.parent.mkdir(parents=True, exist_ok=True)
         sf.write(str(out_path), wav, sample_rate)
         print(f"\ntotal: {total:.2f}s synth for {audio_dur:.2f}s audio  ->  {out_path}")

@@ -37,12 +37,13 @@ import numpy as np
 from src.stt_transcriber import create_transcriber
 from src.translator import Translator
 from src.tts_cloner import VoiceCloner
-from src.utils import DotDict, load_config, setup_logging
+from src.utils import SAMPLE_RATE, TTS_SAMPLE_RATE, DotDict, load_config, setup_logging
 from src.voice_converter import VoiceConverter
 
 logger = logging.getLogger("live-translation.server")
 
 _ROOT = Path(__file__).resolve().parent
+_REFERENCE_DIR = "reference"  # voice samples the clients may name
 _WARMUP_TEXT = "Testing, one, two, three."
 _MAX_BODY = 64 * 1024 * 1024  # 64 MB: far above any utterance (15 s @ 16 kHz = 960 KB)
 
@@ -81,7 +82,7 @@ class Models:
             self.voice_converter = VoiceConverter.from_config(cfg)
         self.stt_lock = threading.Lock()
         self.tts_lock = threading.Lock()
-        self.reference_dir = (_ROOT / cfg.paths.reference_dir).resolve()
+        self.reference_dir = (_ROOT / _REFERENCE_DIR).resolve()
 
     def load(self) -> None:
         if self.transcriber is not None:
@@ -118,7 +119,7 @@ class Models:
             "translate": (f"{self.cfg.translation.model} ({self.cfg.translation.get('style', 'faithful')})"
                           if self.translator else None),
             "vc": self.voice_converter is not None,
-            "sample_rate": self.cfg.tts.sample_rate,
+            "sample_rate": TTS_SAMPLE_RATE,
         }
 
     # ---- stages (called from handler threads) --------------------------------
@@ -133,7 +134,7 @@ class Models:
 
     def voice(self, text: str, lang: str, voice_reference: str, reference_text: str,
               speed_factor: float) -> Tuple[np.ndarray, float, Optional[float]]:
-        """TTS + optional RVC: (audio at tts.sample_rate, tts_ms, vc_ms or None if RVC did not run)."""
+        """TTS + optional RVC: (audio at TTS_SAMPLE_RATE, tts_ms, vc_ms or None if RVC did not run)."""
         if self.voice_cloner is None:
             raise ValueError("TTS is disabled on this server")
         ref = self.reference_path(voice_reference)
@@ -152,12 +153,12 @@ class Models:
         return audio, (t1 - t0) * 1000, vc_ms
 
     def reference_path(self, requested: str) -> str:
-        """Resolve a client-supplied reference path; only files under paths.reference_dir."""
+        """Resolve a client-supplied reference path; only files under reference/."""
         if not requested:
             return ""
         path = (_ROOT / requested).resolve()
         if not path.is_relative_to(self.reference_dir):
-            raise ValueError(f"voice_reference must be inside {self.cfg.paths.reference_dir}/")
+            raise ValueError(f"voice_reference must be inside {_REFERENCE_DIR}/")
         return str(path)
 
 
@@ -230,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
             headers["X-VC-Ms"] = f"{vc_ms:.1f}"
         logger.info("TTS %5.0f ms%s | %4.1fs audio | %s", tts_ms,
                     f" | VC {vc_ms:4.0f} ms" if vc_ms is not None else "",
-                    audio.size / m.cfg.tts.sample_rate, text)
+                    audio.size / TTS_SAMPLE_RATE, text)
         self._send(200, np.ascontiguousarray(audio, dtype="<f4").tobytes(),
                    "application/octet-stream", headers)
 
@@ -264,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
         vc = meta["vc_ms"]
         logger.info("PIPE STT %4.0f | LLM %4.0f | TTS %4.0f | VC %4s ms | %4.1fs -> %4.1fs | %s: %s -> %s",
                     meta["stt_ms"], meta["llm_ms"], meta["tts_ms"], f"{vc:.0f}" if vc is not None else "-",
-                    audio.size / 16000, out.size / m.cfg.tts.sample_rate, lang, text,
+                    audio.size / SAMPLE_RATE, out.size / TTS_SAMPLE_RATE, lang, text,
                     f"[dropped: {reason}]" if reason else meta["translation"])
         header = json.dumps(meta, ensure_ascii=False).encode("utf-8")
         payload = struct.pack("<I", len(header)) + header + np.ascontiguousarray(out, dtype="<f4").tobytes()

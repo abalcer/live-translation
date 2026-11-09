@@ -31,6 +31,8 @@ from typing import Callable, Dict, Optional, Tuple
 
 import numpy as np
 
+from src.utils import SAMPLE_RATE, TTS_SAMPLE_RATE, resample
+
 # CPython refuses to start if PYTHONHASHSEED is outside this range - any child
 # process (multiprocessing resource tracker, PortAudio helpers, ...) would then
 # die at interpreter preinit with "Fatal Python error: config_init_hash_seed".
@@ -39,6 +41,8 @@ _MAX_HASH_SEED = 2**32 - 1
 logger = logging.getLogger("live-translation.tts")
 
 XTTS_LANG_MAP = {"en": "en", "ru": "ru"}
+XTTS_MODEL = "tts_models/multilingual/multi-dataset/xtts_v2"
+F5_CROSS_FADE_S = 0.1
 
 
 class VoiceCloner:
@@ -46,7 +50,7 @@ class VoiceCloner:
         self.cfg = cfg
         self.engine_name = cfg.tts.engine
         self.device = cfg.tts.device
-        self.sample_rate = cfg.tts.sample_rate
+        self.sample_rate = TTS_SAMPLE_RATE
         # Injected, not imported directly, to avoid a hard dependency cycle
         # with src.stt_transcriber - used only to auto-caption reference wavs.
         self._transcribe_fn = transcribe_fn
@@ -73,7 +77,7 @@ class VoiceCloner:
 
     def _load_xtts(self) -> None:
         from TTS.api import TTS
-        self._engine = TTS(self.cfg.tts.xtts.model_name).to(self.device)
+        self._engine = TTS(XTTS_MODEL).to(self.device)
         logger.info("XTTSv2 loaded on %s", self.device)
 
     def _load_say(self) -> None:
@@ -104,13 +108,11 @@ class VoiceCloner:
         elif self._transcribe_fn is not None:
             import soundfile as sf
 
-            from src.utils import resample
-
             audio, sr = sf.read(ref_path, dtype="float32")
             if audio.ndim > 1:
                 audio = audio.mean(axis=1)
-            if sr != 16000:
-                audio = resample(audio, sr, 16000)
+            if sr != SAMPLE_RATE:
+                audio = resample(audio, sr, SAMPLE_RATE)
             text, _ = self._transcribe_fn(audio)
             sidecar.write_text(text, encoding="utf-8")
             logger.info("Auto-transcribed reference '%s' -> cached at %s", ref_path, sidecar)
@@ -173,7 +175,6 @@ class VoiceCloner:
         if wav.ndim > 1:
             wav = wav.mean(axis=1)
         if sr != self.sample_rate:
-            from src.utils import resample
             wav = resample(wav, sr, self.sample_rate)
         return wav.astype(np.float32, copy=False)
 
@@ -184,34 +185,27 @@ class VoiceCloner:
             for chunk in self._engine(text, voice=kokoro_cfg.voice, speed=kokoro_cfg.speed * speed_factor)
         ]
         audio = parts[0] if len(parts) == 1 else np.concatenate(parts)
-        audio = audio.astype(np.float32, copy=False)
-
-        kokoro_native_rate = 24000  # Kokoro's fixed native output rate
-        if self.sample_rate != kokoro_native_rate:
-            from src.utils import resample
-            audio = resample(audio, kokoro_native_rate, self.sample_rate)
-        return audio
+        return audio.astype(np.float32, copy=False)  # Kokoro's native rate is TTS_SAMPLE_RATE
 
     def _synthesize_f5(self, text: str, reference_wav: str, reference_text: str,
                        speed_factor: float = 1.0) -> np.ndarray:
-        from src.utils import resample
-
+        f5_cfg = self.cfg.tts.f5_tts
         ref_text = self._reference_text_for(reference_wav, reference_text)
         # Pass an explicit in-range seed: F5-TTS otherwise picks
         # random.randint(0, sys.maxsize) and writes it verbatim into
         # os.environ["PYTHONHASHSEED"] (see f5_tts.model.utils.seed_everything),
         # which on 64-bit is ~2**63 and corrupts every subprocess spawned
         # afterwards.
-        seed = self.cfg.tts.get("seed")
+        seed = f5_cfg.get("seed")
         if seed is None:
             seed = random.randint(0, _MAX_HASH_SEED)
         wav, sr, _ = self._engine.infer(
             ref_file=reference_wav,
             ref_text=ref_text,
             gen_text=text,
-            speed=self.cfg.tts.speed * speed_factor,
-            nfe_step=self.cfg.tts.nfe_step,
-            cross_fade_duration=self.cfg.tts.cross_fade_duration_s,
+            speed=f5_cfg.speed * speed_factor,
+            nfe_step=f5_cfg.nfe_step,
+            cross_fade_duration=F5_CROSS_FADE_S,
             seed=int(seed) & _MAX_HASH_SEED,
         )
         # Belt and braces in case a future F5-TTS changes how it seeds.
@@ -222,8 +216,6 @@ class VoiceCloner:
         return wav
 
     def _synthesize_xtts(self, text: str, lang: str, reference_wav: str) -> np.ndarray:
-        from src.utils import resample
-
         wav = self._engine.tts(
             text=text,
             speaker_wav=reference_wav,

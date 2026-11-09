@@ -14,9 +14,12 @@ from typing import Deque, List, Optional
 import numpy as np
 import torch
 
-from src.utils import LatencyTracker
+from src.utils import SAMPLE_RATE, LatencyTracker
 
 logger = logging.getLogger("live-translation.vad")
+
+# Silero VAD's native chunk size at 16 kHz.
+_WINDOW = 512
 
 
 def speech_level_db(audio: np.ndarray, sampling_rate: int) -> float:
@@ -37,7 +40,7 @@ def speech_level_db(audio: np.ndarray, sampling_rate: int) -> float:
 @dataclass
 class Utterance:
     route: str
-    audio: np.ndarray          # float32 mono @ vad.sampling_rate
+    audio: np.ndarray          # float32 mono @ SAMPLE_RATE
     utterance_id: int
     tracker: LatencyTracker
     t_started: float = field(default_factory=time.perf_counter)
@@ -57,8 +60,8 @@ class VADProcessor:
         self.cfg = cfg
         self.utterance_queue = utterance_queue
         self.loop = loop
-        self.sampling_rate = cfg.vad.sampling_rate
-        self.window = cfg.vad.window_size_samples
+        self.sampling_rate = SAMPLE_RATE
+        self.window = _WINDOW
         self.max_speech_samples = int(cfg.vad.max_speech_duration_s * self.sampling_rate)
         # Gates against Silero firing on clicks, breaths and background noise:
         # whisper-large-v3-turbo "hears" e.g. "Thank you." in near-silence and

@@ -40,15 +40,14 @@ python3 -c "import sounddevice as sd; print(sd.query_devices())"   # назви 
 AudioCapture → VADProcessor → [Utterance] → STT → [SttResult] → Translate → [TranslateResult] → TTS → [RVC] → AudioPlayer
 ```
 
-- Блокуючі виклики моделей виконуються в `ThreadPoolExecutor` (`pipeline.worker_threads`).
-  Для STT і TTS тут має бути **1**: один Metal/MPS-контекст не можна використовувати паралельно.
+- Блокуючі виклики моделей виконуються в `ThreadPoolExecutor` з одним потоком на етап: один Metal/MPS-контекст не можна використовувати паралельно.
 - `src/audio_stream.py` — захоплення й відтворення через sounddevice з кільцевим буфером. Пристрої шукаються за підрядком назви, без урахування регістру.
 - `src/vad_processor.py` — Silero VAD; вікно 512 семплів при 16 кГц змінювати не можна.
 - `src/stt_transcriber.py` — `create_transcriber()` за `stt.engine`: `mlx_whisper` (Mac) або `faster_whisper` (CUDA, на сервері). Повертає `(text, lang)`; повтор розпізнавання як ru/uk і фільтри галюцинацій — у базовому `Transcriber`.
 - `src/remote_client.py` — `RemotePipeline` (`/translate`), `RemoteTranscriber` і `RemoteVoice` (окремі етапи) через HTTP до `inference_server.py`; формат обміну описано в docstring модуля. У режимі `remote.pipeline` `main.py` замість етапів STT/Translate/TTS запускає `_remote_submit_stage` (до `remote.max_in_flight` запитів паралельно) і `_remote_play_stage` (відповіді в порядку фраз).
 - `src/translator.py` — HTTP-запит до Ollama `/api/generate`; напрям перекладу береться з `translation.direction_map`.
 - `src/tts_cloner.py` — `VoiceCloner` з рушіями `f5_tts` | `xtts_v2` (клонують голос) і `say` | `kokoro` (без клонування).
-  Для F5-TTS потрібен транскрипт зразка: якщо `voice_reference_text` порожній, він береться з `reference/<ім'я>.txt`, а якщо файлу немає — генерується через STT і зберігається туди ж.
+  Для F5-TTS потрібен транскрипт зразка: якщо `voice_reference_text` не задано, він береться з `reference/<ім'я>.txt`, а якщо файлу немає — генерується через STT і зберігається туди ж.
 - `src/voice_converter.py` — опційний етап RVC (`tts.voice_conversion.enabled`): замінює тембр виходу будь-якого рушія TTS на голос користувача.
   Applio має несумісні з `.venv` залежності, тому модель працює в окремому процесі `src/rvc_worker.py` під `vendor/applio/.venv` (cwd = `vendor/applio`), обмін — сирі float32 через stdin/stdout за протоколом із `src/rvc_protocol.py`.
   `rvc_worker.py` не можна імпортувати з основного конвеєра: він залежить лише від stdlib, numpy, `rvc_protocol` і Applio. Тому `rvc_protocol.py` теж має залежати лише від stdlib і numpy. Applio закріплено на коміті в `setup_rvc.sh`; воркер використовує його внутрішні API (`Pipeline.pipeline`, кешування FAISS), тож оновлення Applio треба перевіряти.
@@ -58,7 +57,8 @@ AudioCapture → VADProcessor → [Utterance] → STT → [SttResult] → Transl
 ## Конфігурація
 
 Усі параметри зберігаються в `config.yaml`, коментарі в ньому англійською.
-Робоча частота конвеєра — 16 кГц; TTS видає 24 кГц, і `AudioPlayer` перетворює звук на частоту пристрою.
+Робоча частота конвеєра — 16 кГц (`SAMPLE_RATE`), TTS видає 24 кГц (`TTS_SAMPLE_RATE`); обидві — константи в `src/utils.py`, бо їх диктують моделі. `AudioPlayer` перетворює звук на частоту пристрою.
+У конфіг не виносимо значення, які не можна змінити без зламу (частоти, вікно VAD, кількість потоків) або які ніхто не налаштовує.
 Назви пристроїв залежать від мови macOS (наприклад, «Мікрофон MacBook Pro»).
 
 ## Правила

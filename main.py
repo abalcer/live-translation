@@ -41,7 +41,7 @@ from src.remote_client import RemotePipeline, RemoteSession, RemoteTranscriber, 
 from src.stt_transcriber import create_transcriber
 from src.translator import Translator
 from src.tts_cloner import VoiceCloner
-from src.utils import LatencyTracker, load_config, setup_logging
+from src.utils import SAMPLE_RATE, TTS_SAMPLE_RATE, LatencyTracker, load_config, setup_logging
 from src.vad_processor import Utterance, VADProcessor
 from src.voice_converter import VoiceConverter
 
@@ -134,12 +134,9 @@ class Pipeline:
                 self.voice_cloner = VoiceCloner(cfg, transcribe_fn=self.transcriber.transcribe)
                 self.voice_converter = VoiceConverter.from_config(cfg)
 
-        self._stt_executor = ThreadPoolExecutor(
-            max_workers=cfg.pipeline.worker_threads.stt, thread_name_prefix="stt"
-        )
-        self._tts_executor = ThreadPoolExecutor(
-            max_workers=cfg.pipeline.worker_threads.tts, thread_name_prefix="tts"
-        )
+        # One thread each: a single Metal/MPS context must not be used concurrently.
+        self._stt_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
+        self._tts_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
         self._tasks: List[asyncio.Task] = []
 
     # ---- setup ------------------------------------------------------------
@@ -200,7 +197,7 @@ class Pipeline:
 
             self.captures[name] = AudioCapture(
                 device_name=devices[route["input_device"]],
-                sample_rate=self.cfg.audio.sample_rate,
+                sample_rate=SAMPLE_RATE,
                 blocksize=self.cfg.audio.blocksize,
                 loop=loop,
                 out_queue=frame_q,
@@ -208,7 +205,7 @@ class Pipeline:
             if route.get("speak", True):
                 self.players[name] = AudioPlayer(
                     device_name=devices[route["output_device"]],
-                    sample_rate=self.cfg.tts.sample_rate,
+                    sample_rate=TTS_SAMPLE_RATE,
                     blocksize=self.cfg.audio.blocksize,
                 )
             self.vads[name] = VADProcessor(

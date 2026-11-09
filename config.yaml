@@ -14,11 +14,10 @@
 #   2. In Google Meet, set Microphone = "BlackHole 16ch".
 # ==============================================================================
 
+# Fixed sample rates (16 kHz capture/VAD/STT, 24 kHz TTS output) live in
+# src/utils.py: they are dictated by the models, not tunable.
 audio:
-  sample_rate: 16000        # working rate for capture / VAD / STT
-  channels: 1
-  blocksize: 512             # samples per capture callback (~32ms @16kHz)
-  dtype: "float32"
+  blocksize: 512             # samples per capture/playback callback (~32ms @16kHz)
 
   # Logical name -> actual CoreAudio device name (substring match, case-insensitive).
   # NOTE: device names are whatever macOS reports for your system language/locale
@@ -46,12 +45,11 @@ routes:
     speak: true
     input_device: mic_input
     output_device: meet_output
-    voice_reference: "reference/reference_speaker.wav"   # your cloned voice
-    voice_reference_text: ""                              # optional, auto-transcribed if empty
+    voice_reference: "reference/reference_speaker.wav"   # your cloned voice (f5_tts/xtts_v2)
+    # voice_reference_text: "..."  # F5-TTS transcript of the sample; default: <ref>.txt,
+    #                              # auto-transcribed by Whisper on first use
 
 vad:
-  sampling_rate: 16000
-  window_size_samples: 512        # Silero's native chunk size at 16kHz - do not change without changing sample_rate
   threshold: 0.5                   # speech probability trigger (0..1)
   min_speech_duration_ms: 250     # shorter segments (clicks, taps) are dropped before STT
   min_rms_db: -50                  # quieter segments (breaths, background) are dropped before STT;
@@ -70,10 +68,6 @@ stt:
   # "mlx-community/whisper-large-v3-turbo" - best accuracy/speed tradeoff on M-series.
   # Swap to "mlx-community/whisper-medium-mlx" for lower latency at slightly lower accuracy.
   model: "mlx-community/whisper-large-v3-turbo"
-  language_auto_detect: true
-  languages: ["ru", "uk", "en"]           # used as a hint / fallback when auto-detect is off
-  temperature: 0.0
-  condition_on_previous_text: false  # keep utterances independent -> lower latency, no drift
   # Transcripts in other languages are not translated. Noise and near-silence
   # are almost always "heard" as English ("Thank you."), and the remote side's
   # English leaking from speakers into the mic is dropped too. Whisper codes:
@@ -102,7 +96,6 @@ stt:
     - "thank you for watching"
 
 translation:
-  engine: "ollama"
   endpoint: "http://192.168.0.100:11434/api/generate"   # Ollama on the PC (RTX 5070 Ti)
   model: "translategemma:12b"      # best quality in bench_translate.py on the PC
   # "concise"  - compress like a simultaneous interpreter (drop fillers, hedges,
@@ -130,20 +123,15 @@ tts:
   engine: "kokoro"                   # "f5_tts" | "xtts_v2" | "say" | "kokoro"
                                      # (plain `say`: engine "say" + voice_conversion.enabled false)
   device: "mps"                       # Metal Performance Shaders backend (f5_tts/xtts_v2/kokoro)
-  sample_rate: 24000                  # F5-TTS/Kokoro native output rate (XTTSv2/say output is resampled to match)
-  speed: 0.6
-  # F5-TTS denoising steps: cost scales ~linearly with this. 16 is the
-  # library's "balanced" default but is too slow for live interpretation on
-  # MPS (measured ~5s for a 2-word phrase). 8 roughly halves TTS latency;
-  # drop to 4-6 for more speed at a noticeable quality cost, or raise back
-  # toward 16-32 if you have latency budget to spare and want cleaner audio.
-  nfe_step: 8
-  cross_fade_duration_s: 0.1
-  seed: null                         # F5-TTS sampling seed; null = random each call.
-                                     # Kept in [0, 2**32-1] so it can't corrupt
-                                     # PYTHONHASHSEED for child processes.
-  xtts:
-    model_name: "tts_models/multilingual/multi-dataset/xtts_v2"
+  f5_tts:
+    speed: 0.6
+    # Denoising steps: cost scales ~linearly with this. 16 is the library's
+    # "balanced" default but is too slow for live interpretation on MPS
+    # (measured ~5s for a 2-word phrase). 8 roughly halves TTS latency;
+    # drop to 4-6 for more speed at a noticeable quality cost, or raise back
+    # toward 16-32 if you have latency budget to spare and want cleaner audio.
+    nfe_step: 8
+    seed: null                        # sampling seed; null = random each call
   say:
     # macOS built-in Speech Synthesis - no voice cloning, no reference audio,
     # ~0.5-1s per phrase (vs ~3-5s for f5_tts/xtts_v2). List installed voices
@@ -162,7 +150,7 @@ tts:
     # to normal once caught up. At speed 1.0 the English TTS of a translation
     # ran ~1.5x longer than the Russian source, so continuous speech built a
     # backlog of 15+ s within a minute. Multiplies kokoro.speed / say.rate /
-    # tts.speed (f5_tts); xtts_v2 ignores it. Shown as SPEED in the log.
+    # f5_tts.speed; xtts_v2 ignores it. Shown as SPEED in the log.
     enabled: true
     start_s: 2.0                      # queued seconds where speeding up begins (factor 1.0)
     full_s: 8.0                       # queued seconds where max_factor is reached
@@ -176,8 +164,7 @@ tts:
     # it once with ./setup_rvc.sh. Adds ~0.25-0.8s per 1-12s phrase on MPS
     # (the "VC" column in the latency log); ~15s one-off warm-up at startup.
     enabled: true
-    applio_dir: "vendor/applio"
-    python: ""                        # "" = <applio_dir>/.venv/bin/python
+    applio_dir: "vendor/applio"       # interpreter: <applio_dir>/.venv or env (Windows installer)
     model: "models/my_voice.pth"
     index: "models/my_voice.index"   # "" = no index (index_rate is then ignored)
     pitch: 0                          # semitones; 0 = TTS voice F0 already matches yours
@@ -185,8 +172,8 @@ tts:
     index_rate: 0.3                   # 0..1: pull towards the training-set timbre;
                                       # 0.3 sounded closest in the listening test
     protect: 0.33                     # 0..0.5: keep consonants/breaths from the TTS
-    volume_envelope: 1.0              # 1 = loudness contour of the RVC output
-    f0_method: "rmvpe"
+    # Also accepted (worker defaults in src/rvc_worker.py): volume_envelope (1.0),
+    # f0_method ("rmvpe"), warmup_max_s (12).
     embedder: "contentvec"            # must match the embedder the model was trained with
 
 # ------------------------------------------------------------------------------
@@ -214,10 +201,6 @@ pipeline:
   # of already queued playback (the QUEUE column of the latency log).
   queue_warn_s: 8.0
   log_level: "INFO"
-  worker_threads:
-    stt: 1          # keep at 1: a single Metal/MPS context should not be hit concurrently
-    translation: 2   # Ollama can comfortably serve a couple of concurrent requests
-    tts: 1           # keep at 1 for the same reason as stt
 
 # ------------------------------------------------------------------------------
 # inference_server.py (runs on the PC only). `overrides` is deep-merged over the
@@ -244,11 +227,6 @@ server:
         # first longer phrase took ~1.1 s instead of ~0.7 s in RVC. English TTS of
         # a 15 s utterance (vad.max_speech_duration_s) runs up to ~20 s.
         warmup_max_s: 20
-
-paths:
-  models_dir: "models"
-  reference_dir: "reference"
-  logs_dir: "logs"
 
 # ==============================================================================
 # Gemini Live API - cloud alternative to the local pipeline above.

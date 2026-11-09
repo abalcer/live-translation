@@ -12,6 +12,11 @@ from typing import Any, Dict, Union
 
 import yaml
 
+# Fixed by the models, so not configurable: Silero VAD and Whisper take 16 kHz
+# mono; F5-TTS and Kokoro output 24 kHz (XTTSv2 / `say` / RVC are resampled to it).
+SAMPLE_RATE = 16000
+TTS_SAMPLE_RATE = 24000
+
 
 class DotDict(dict):
     """A dict that also allows attribute-style access, recursively.

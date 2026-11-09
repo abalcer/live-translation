@@ -17,7 +17,13 @@ from typing import Dict, Optional, Tuple
 
 import numpy as np
 
+from src.utils import SAMPLE_RATE
+
 logger = logging.getLogger("live-translation.stt")
+
+# Greedy decoding and no conditioning on the previous text: utterances are
+# independent, which keeps latency low and avoids drift between phrases.
+_TEMPERATURE = 0.0
 
 _NON_WORD = re.compile(r"[\W_]+", re.UNICODE)
 
@@ -55,7 +61,7 @@ class Transcriber:
         """Import + warm up the model once at startup (first call compiles/loads weights)."""
         import mlx_whisper
         self._mlx_whisper = mlx_whisper
-        dummy = np.zeros(16000, dtype=np.float32)  # 1s of silence
+        dummy = np.zeros(SAMPLE_RATE, dtype=np.float32)  # 1s of silence
         self._run(dummy, None)
         self._language_probs(dummy)
         logger.info("mlx-whisper ready: %s", self.model_repo)
@@ -66,9 +72,8 @@ class Transcriber:
             raise RuntimeError("Transcriber.load() must be called before transcribe()")
 
         audio = np.asarray(audio, dtype=np.float32)
-        forced = None if self.cfg.stt.language_auto_detect else self.cfg.stt.languages[0]
-        text, lang = self._run(audio, forced)
-        if forced is None and self.accept_languages and lang not in self.accept_languages:
+        text, lang = self._run(audio, None)
+        if self.accept_languages and lang not in self.accept_languages:
             # Speech played through a speaker or with a bad mic is sometimes
             # detected as another language ("Магазин не работал" -> cs, a quiet
             # phrase -> en with p(ru) = 0.18) and would be dropped. Retry it in
@@ -92,8 +97,8 @@ class Transcriber:
     def _run(self, audio: np.ndarray, language: Optional[str]) -> Tuple[str, str]:
         kwargs = dict(
             path_or_hf_repo=self.model_repo,
-            temperature=self.cfg.stt.temperature,
-            condition_on_previous_text=self.cfg.stt.condition_on_previous_text,
+            temperature=_TEMPERATURE,
+            condition_on_previous_text=False,
             fp16=True,
             verbose=None,  # None = no "Detected language" line / progress bar
         )
@@ -101,7 +106,7 @@ class Transcriber:
             kwargs["language"] = language
         result = self._mlx_whisper.transcribe(audio, **kwargs)
         text = (result.get("text") or "").strip()
-        return text, result.get("language") or language or self.cfg.stt.languages[0]
+        return text, result.get("language") or language or ""
 
     def _language_probs(self, audio: np.ndarray) -> Dict[str, float]:
         """Whisper's language distribution for the first 30 s (one encoder pass, ~0.4 s)."""
@@ -159,7 +164,7 @@ class FasterWhisperTranscriber(Transcriber):
         device = self.cfg.stt.get("device", "cuda")
         compute_type = self.cfg.stt.get("compute_type", "float16")
         self._model = WhisperModel(self.model_repo, device=device, compute_type=compute_type)
-        self._run(np.zeros(16000, dtype=np.float32), None)  # 1s of silence: CUDA kernels, cuDNN
+        self._run(np.zeros(SAMPLE_RATE, dtype=np.float32), None)  # 1s of silence: CUDA kernels, cuDNN
         logger.info("faster-whisper ready: %s on %s (%s)", self.model_repo, device, compute_type)
 
     def _loaded(self) -> bool:
@@ -169,8 +174,8 @@ class FasterWhisperTranscriber(Transcriber):
         segments, info = self._model.transcribe(
             audio,
             language=language,
-            temperature=self.cfg.stt.temperature,
-            condition_on_previous_text=self.cfg.stt.condition_on_previous_text,
+            temperature=_TEMPERATURE,
+            condition_on_previous_text=False,
             beam_size=1,                # greedy, like mlx-whisper's default
             without_timestamps=True,
             vad_filter=False,           # utterances are already cut by Silero VAD
@@ -178,7 +183,7 @@ class FasterWhisperTranscriber(Transcriber):
         text = "".join(seg.text for seg in segments).strip()
         if language is None:
             self._last_probs = dict(info.all_language_probs or [])
-        return text, info.language or language or self.cfg.stt.languages[0]
+        return text, info.language or language or ""
 
     def _language_probs(self, audio: np.ndarray) -> Dict[str, float]:
         # Called by transcribe() right after an auto-detect _run() on the same audio.

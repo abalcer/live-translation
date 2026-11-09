@@ -27,7 +27,7 @@ from typing import Optional
 import numpy as np
 
 from src import rvc_protocol as proto
-from src.utils import resample
+from src.utils import TTS_SAMPLE_RATE, resample
 
 logger = logging.getLogger("live-translation.vc")
 
@@ -51,7 +51,7 @@ def _default_python(applio_dir: Path) -> Path:
 class VoiceConverter:
     def __init__(self, cfg):
         self.vc_cfg = cfg.tts.voice_conversion
-        self.sample_rate = cfg.tts.sample_rate
+        self.sample_rate = TTS_SAMPLE_RATE
         self._proc: Optional[subprocess.Popen] = None
         self._model_rate = 0
         # The TTS executor already serializes calls; the lock just keeps the
@@ -68,7 +68,7 @@ class VoiceConverter:
     def load(self) -> None:
         """Start the worker and block until it has loaded and warmed up (~15 s)."""
         applio_dir = Path(self.vc_cfg.applio_dir).resolve()
-        python = Path(self.vc_cfg.get("python") or _default_python(applio_dir))
+        python = _default_python(applio_dir)
         model = Path(self.vc_cfg.model).resolve()
         index = Path(self.vc_cfg.index).resolve() if self.vc_cfg.get("index") else None
 
@@ -118,7 +118,7 @@ class VoiceConverter:
 
     # ---- conversion -----------------------------------------------------
     def convert(self, audio: np.ndarray) -> np.ndarray:
-        """Convert mono float32 audio at tts.sample_rate; returns the same rate."""
+        """Convert mono float32 audio at TTS_SAMPLE_RATE; returns the same rate."""
         if not audio.size:
             return audio
         if self._proc is None or self._proc.poll() is not None:

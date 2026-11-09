@@ -127,8 +127,9 @@ class Translator:
         self.timeout = cfg.translation.timeout_s
         self.direction_map = dict(cfg.translation.direction_map)
         self.style = cfg.translation.get("style", "faithful")
+        # The translate stage awaits one phrase at a time, so one thread is enough.
         self._executor = ThreadPoolExecutor(
-            max_workers=cfg.pipeline.worker_threads.translation,
+            max_workers=1,
             thread_name_prefix="translate",
         )
         # Recent (source, translation) pairs, kept only for terminology
