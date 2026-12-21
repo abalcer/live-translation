@@ -9,7 +9,7 @@
 
 Дві незалежні реалізації:
 - **`main.py`** — локальний конвеєр: Silero VAD → mlx-whisper → Ollama → TTS із клонуванням голосу.
-- **`inference_server.py`** — HTTP-сервер для PC з RTX 5070 Ti (Windows, CUDA): з `config.yaml → remote.pipeline` виконує весь ланцюжок STT → переклад (Ollama) → TTS → RVC одним запитом `POST /translate` на фразу; з `remote.stt`/`remote.tts` — окремі етапи. Мак тоді лише захоплює звук, запускає VAD і відтворює результат. Сервер читає той самий `config.yaml`, поверх якого накладається `server.overrides`.
+- **`inference_server.py`** — HTTP-сервер для PC з RTX 5070 Ti (Windows, CUDA): з `config.yaml → remote.pipeline` виконує весь ланцюжок STT → переклад (Ollama) → TTS → RVC одним запитом `POST /translate` на фразу. Мак тоді лише захоплює звук, запускає VAD і відтворює результат. Сервер читає той самий `config.yaml`, поверх якого накладається `server.overrides`.
 - **`gemini_translate.py`** — хмарна альтернатива: один потік Gemini Live API (`gemini-3.5-live-translate-preview`). Читає `config.yaml → gemini:` (через `src.utils.load_config`), прапорці CLI мають пріоритет. Аудіо через PyAudio (не sounddevice), з власним потоковим `LinearResampler` 24 кГц → частота вихідного пристрою. Виводить у BlackHole 2ch, тоді як `main.py` — у BlackHole 16ch.
 
 ## Команди
@@ -25,7 +25,7 @@ python tts_test.py --translate "текст"  # спершу переклад ч�
 python tts_test.py --no-vc "text"       # те саме без RVC (для порівняння)
 ./setup_rvc.sh                          # встановити Applio для RVC у vendor/applio (опційно)
 python bench_translate.py model1 model2 # затримка й якість перекладу кількох моделей Ollama на однакових фразах
-# На PC (Windows): .venv-server\Scripts\activate && python inference_server.py   # [--no-stt | --no-tts]
+# На PC (Windows): .venv-server\Scripts\activate && python inference_server.py   # [--no-tts]
 python3 -c "import sounddevice as sd; print(sd.query_devices())"   # назви аудіопристроїв
 ```
 
@@ -37,15 +37,16 @@ python3 -c "import sounddevice as sd; print(sd.query_devices())"   # назви 
 Кожен маршрут із `config.yaml → routes` — окремий конвеєр з асинхронних задач, з'єднаних через `asyncio.Queue`:
 
 ```
-AudioCapture → VADProcessor → [Utterance] → STT → [SttResult] → Translate → [TranslateResult] → TTS → [RVC] → AudioPlayer
+AudioCapture → VADProcessor → [Utterance] → STT → [Phrase] → Translate → [Phrase] → TTS → [RVC] → AudioPlayer
 ```
 
 - Блокуючі виклики моделей виконуються в `ThreadPoolExecutor` з одним потоком на етап: один Metal/MPS-контекст не можна використовувати паралельно.
-- `src/audio_stream.py` — захоплення й відтворення через sounddevice з кільцевим буфером. Пристрої шукаються за підрядком назви, без урахування регістру.
+- `src/audio_stream.py` — захоплення й відтворення через sounddevice з необмеженою чергою відтворення (фрази грають повністю й по черзі). Пристрої шукаються за підрядком назви, без урахування регістру.
 - `src/vad_processor.py` — Silero VAD; вікно 512 семплів при 16 кГц змінювати не можна.
 - `src/stt_transcriber.py` — `create_transcriber()` за `stt.engine`: `mlx_whisper` (Mac) або `faster_whisper` (CUDA, на сервері). Повертає `(text, lang)`; повтор розпізнавання як ru/uk і фільтри галюцинацій — у базовому `Transcriber`.
-- `src/remote_client.py` — `RemotePipeline` (`/translate`), `RemoteTranscriber` і `RemoteVoice` (окремі етапи) через HTTP до `inference_server.py`; формат обміну описано в docstring модуля. У режимі `remote.pipeline` `main.py` замість етапів STT/Translate/TTS запускає `_remote_submit_stage` (до `remote.max_in_flight` запитів паралельно) і `_remote_play_stage` (відповіді в порядку фраз).
-- `src/translator.py` — HTTP-запит до Ollama `/api/generate`; напрям перекладу береться з `translation.direction_map`.
+- `src/remote_client.py` — `RemotePipeline`: HTTP-запит `/translate` до `inference_server.py`; формат обміну описано в docstring модуля. У режимі `remote.pipeline` `main.py` замість етапів STT/Translate/TTS запускає `_remote_submit_stage` (до `remote.max_in_flight` запитів паралельно) і `_remote_play_stage` (відповіді в порядку фраз).
+- Маршрут може задати `stt_language` (примусова мова Whisper без визначення й без фільтра мов) і `target_lang` (замість `translation.direction_map`); у режимі `remote.pipeline` вони передаються серверу параметрами запиту. Маршрут із `speak: false` лише друкує переклад.
+- `src/translator.py` — HTTP-запит до Ollama `/api/generate`; напрям перекладу береться з `target_lang` маршруту або `translation.direction_map`, контекст попередніх фраз окремий для кожного напряму.
 - `src/tts_cloner.py` — `VoiceCloner` з рушіями `f5_tts` | `xtts_v2` (клонують голос) і `say` | `kokoro` (без клонування).
   Для F5-TTS потрібен транскрипт зразка: якщо `voice_reference_text` не задано, він береться з `reference/<ім'я>.txt`, а якщо файлу немає — генерується через STT і зберігається туди ж.
 - `src/voice_converter.py` — опційний етап RVC (`tts.voice_conversion.enabled`): замінює тембр виходу будь-якого рушія TTS на голос користувача.

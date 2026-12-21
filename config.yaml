@@ -27,6 +27,10 @@ audio:
   devices:
     mic_input: "Мікрофон MacBook Pro"
     meet_output: "BlackHole 16ch"
+    # What the remote party says: set Meet's SPEAKER to a Multi-Output Device
+    # (Audio MIDI Setup: your headphones + "BlackHole 2ch") so you still hear
+    # them, and the incoming route captures the copy from BlackHole 2ch.
+    meet_capture: "BlackHole 2ch"
 
 # ------------------------------------------------------------------------------
 # Translation routes. Each route wires one input device through the
@@ -38,6 +42,12 @@ audio:
 #   speak: false           - stop after the LLM step; the translated text is
 #                            printed to the console only (no TTS, no playback,
 #                            output_device is ignored).
+#   stt_language: "en"     - force Whisper to this language: no detection pass
+#                            (a little faster) and no stt.accept_languages filter,
+#                            so noise or echo in another language is transcribed
+#                            as this one instead of dropped. Default: detect.
+#   target_lang: "uk"      - translate into this language instead of
+#                            translation.direction_map.
 # ------------------------------------------------------------------------------
 routes:
   - name: outgoing_mic_to_meet
@@ -48,6 +58,14 @@ routes:
     voice_reference: "reference/reference_speaker.wav"   # your cloned voice (f5_tts/xtts_v2)
     # voice_reference_text: "..."  # F5-TTS transcript of the sample; default: <ref>.txt,
     #                              # auto-transcribed by Whisper on first use
+
+  # The remote party's English -> Ukrainian text in the console (no voice).
+  - name: incoming_meet_to_console
+    enabled: true
+    speak: false
+    input_device: meet_capture
+    stt_language: "en"               # Meet's audio is clean, no need to detect
+    target_lang: "uk"
 
 vad:
   threshold: 0.5                   # speech probability trigger (0..1)
@@ -64,7 +82,7 @@ vad:
 
 stt:
   engine: "mlx_whisper"              # "mlx_whisper" (Apple Silicon) | "faster_whisper" (NVIDIA/CUDA)
-                                     # ignored on the Mac when remote.stt is true
+                                     # ignored on the Mac with remote.pipeline
   # "mlx-community/whisper-large-v3-turbo" - best accuracy/speed tradeoff on M-series.
   # Swap to "mlx-community/whisper-medium-mlx" for lower latency at slightly lower accuracy.
   model: "mlx-community/whisper-large-v3-turbo"
@@ -177,22 +195,17 @@ tts:
     embedder: "contentvec"            # must match the embedder the model was trained with
 
 # ------------------------------------------------------------------------------
-# Remote GPU stages. main.py sends each utterance to inference_server.py on
-# the PC (RTX 5070 Ti) instead of running the model on the Mac; the Mac then
-# only captures, runs the VAD and plays the result into BlackHole.
-#   pipeline: true - STT -> translation -> TTS -> RVC in ONE request per
-#                    utterance (translation.* and tts.* apply on the PC);
-#                    stt / tts below are then ignored
-#   stt: true      - only Whisper on the PC (faster-whisper, see server.overrides.stt)
-#   tts: true      - only TTS + RVC on the PC (tts.engine / tts.voice_conversion apply there)
+# Remote GPU pipeline. With pipeline: true main.py sends each utterance to
+# inference_server.py on the PC (RTX 5070 Ti), which runs STT -> translation
+# -> TTS -> RVC in ONE request (stt.*, translation.* and tts.* apply on the
+# PC, with server.overrides); the Mac only captures, runs the VAD and plays
+# the result into BlackHole. false = everything runs on the Mac.
 # Start the server first: python inference_server.py (on the PC).
 # ------------------------------------------------------------------------------
 remote:
   url: "http://192.168.0.100:8765"
   pipeline: true
   max_in_flight: 3                   # utterances on the server at once (pipelined stages)
-  stt: true
-  tts: true
   timeout_s: 30
 
 pipeline:

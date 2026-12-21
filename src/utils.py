@@ -8,7 +8,7 @@ import logging
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, Union
+from typing import Any, Dict, Optional, Union
 
 import yaml
 
@@ -48,7 +48,7 @@ def load_config(path: Union[str, Path] = "config.yaml") -> DotDict:
     return DotDict(raw)
 
 
-def setup_logging(level: str = "INFO") -> logging.Logger:
+def setup_logging(level: str = "INFO") -> None:
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
         format="%(asctime)s.%(msecs)03d | %(levelname)-7s | %(name)-28s | %(message)s",
@@ -58,7 +58,6 @@ def setup_logging(level: str = "INFO") -> logging.Logger:
     # Silence noisy third-party loggers so pipeline logs stay readable.
     for noisy in ("urllib3", "httpx", "httpx2", "huggingface_hub", "numba", "TTS", "matplotlib"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
-    return logging.getLogger("live-translation")
 
 
 class LatencyTracker:
@@ -83,10 +82,11 @@ class LatencyTracker:
       to play), i.e. the pure system processing latency after you stop talking.
     """
 
-    def __init__(self, route: str, utterance_id: int):
+    def __init__(self, route: str, utterance_id: int, started: Optional[float] = None):
+        """`started`: perf_counter() of the speech onset (default: now)."""
         self.route = route
         self.utterance_id = utterance_id
-        self._t: Dict[str, float] = {"created": time.perf_counter()}
+        self._t: Dict[str, float] = {"created": started if started is not None else time.perf_counter()}
 
     def mark(self, stage: str) -> None:
         self._t[stage] = time.perf_counter()

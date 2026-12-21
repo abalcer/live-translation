@@ -8,7 +8,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Deque, List, Optional
 
 import numpy as np
@@ -43,7 +43,6 @@ class Utterance:
     audio: np.ndarray          # float32 mono @ SAMPLE_RATE
     utterance_id: int
     tracker: LatencyTracker
-    t_started: float = field(default_factory=time.perf_counter)
 
 
 class VADProcessor:
@@ -124,9 +123,7 @@ class VADProcessor:
                          len(audio) * 1000 // self.sampling_rate, speech_level_db(audio, self.sampling_rate))
         self._utterance_counter += 1
 
-        tracker = LatencyTracker(self.route, self._utterance_counter)
-        if self._speech_start_t is not None:
-            tracker._t["created"] = self._speech_start_t  # anchor to true speech onset
+        tracker = LatencyTracker(self.route, self._utterance_counter, started=self._speech_start_t)
         tracker.mark("vad")  # utterance confirmed complete
 
         utt = Utterance(route=self.route, audio=audio, utterance_id=self._utterance_counter, tracker=tracker)

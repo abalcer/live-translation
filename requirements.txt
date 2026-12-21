@@ -1,5 +1,5 @@
 # ==============================================================================
-# Live RU<->EN translation + voice cloning pipeline - Python dependencies
+# Live RU/UK <-> EN translation + voice cloning pipeline - Python dependencies
 # Target: macOS, Apple Silicon (M-series), Python 3.11
 # ==============================================================================
 
@@ -9,9 +9,8 @@ PyYAML>=6.0.1
 requests>=2.31.0
 
 # ---- Audio I/O & routing --------------------------------------------------
-# sounddevice (PortAudio bindings) is the primary capture/playback backend
-# used by src/audio_stream.py. PyAudio is kept as an alternative/fallback
-# backend as requested by the spec - not imported by default.
+# sounddevice (PortAudio bindings): capture/playback in src/audio_stream.py.
+# PyAudio: used only by gemini_translate.py.
 sounddevice>=0.4.6
 PyAudio>=0.2.14
 soundfile>=0.12.1
@@ -42,6 +41,3 @@ kokoro>=0.9.4            # Kokoro-82M - small neural TTS, no cloning, built-in v
 # Not needed for the local main.py pipeline.
 google-genai>=1.0.0
 python-dotenv>=1.0.0     # loads GEMINI_API_KEY from .env
-
-# ---- Misc utilities ----------------------------------------------------------
-tqdm>=4.66.0

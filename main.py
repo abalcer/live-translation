@@ -1,6 +1,6 @@
 """
-Live bidirectional RU<->EN speech translation with real-time voice cloning,
-routed through BlackHole virtual audio devices into Google Meet.
+Live speech translation with real-time voice cloning, routed through
+BlackHole virtual audio devices into Google Meet.
 
 Pipeline per route:
 
@@ -8,13 +8,13 @@ Pipeline per route:
             -> TTS (voice clone) -> [RVC voice conversion] -> playback
 
 The RVC stage is optional (config.yaml tts.voice_conversion.enabled) and runs
-in the same TTS worker thread, right after synthesis.
+in the same TTS worker thread, right after synthesis. A route with
+`speak: false` stops after translation and only prints the text.
 
-The models can run on the PC's GPU instead (server: inference_server.py);
-this machine then only captures, runs the VAD and plays the result:
-  - remote.pipeline: STT -> translation -> TTS -> RVC in one request per
-    utterance (up to remote.max_in_flight utterances on the server at once);
-  - remote.stt / remote.tts: single stages, translation from here to Ollama.
+With remote.pipeline the models run on the PC's GPU instead
+(inference_server.py): STT -> translation -> TTS -> RVC in one request per
+utterance, up to remote.max_in_flight utterances on the server at once; this
+machine then only captures, runs the VAD and plays the result.
 
 Stages run as independent asyncio tasks connected by asyncio.Queue, so while
 utterance N is being synthesized, utterance N+1 is already being
@@ -27,29 +27,26 @@ Run:
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import numpy as np
 
 from src.audio_stream import AudioCapture, AudioPlayer
-from src.remote_client import RemotePipeline, RemoteSession, RemoteTranscriber, RemoteVoice
+from src.remote_client import RemotePipeline
 from src.stt_transcriber import create_transcriber
 from src.translator import Translator
-from src.tts_cloner import VoiceCloner
+from src.tts_cloner import WARMUP_TEXT, VoiceCloner
 from src.utils import SAMPLE_RATE, TTS_SAMPLE_RATE, LatencyTracker, load_config, setup_logging
 from src.vad_processor import Utterance, VADProcessor
 from src.voice_converter import VoiceConverter
 
 logger = logging.getLogger("live-translation.main")
-
-# Every route translates into English (translation.direction_map), so that is
-# the language the TTS speaks.
-_WARMUP_TEXT = "Testing, one, two, three."
 
 
 def adaptive_speed_factor(adaptive_cfg, queued_s: float) -> float:
@@ -71,16 +68,8 @@ def adaptive_speed_factor(adaptive_cfg, queued_s: float) -> float:
 
 
 @dataclass
-class SttResult:
-    route: str
-    utterance_id: int
-    text: str
-    lang: str
-    tracker: LatencyTracker
-
-
-@dataclass
-class TranslateResult:
+class Phrase:
+    """Text of one utterance between stages: the transcript, then its translation."""
     route: str
     utterance_id: int
     text: str
@@ -94,61 +83,52 @@ class Pipeline:
         self.routes: List[dict] = [r for r in cfg.routes if r.get("enabled", True)]
         if not self.routes:
             raise RuntimeError("No enabled routes in config.yaml -> routes")
+        self._route_cfg = {r["name"]: r for r in self.routes}
+        self._any_speaking = any(r.get("speak", True) for r in self.routes)
 
         qsize = cfg.pipeline.max_queue_size
         self.frame_queues: Dict[str, asyncio.Queue] = {}
         self.utterance_queue: "asyncio.Queue[Utterance]" = asyncio.Queue(maxsize=qsize)
-        self.stt_out_queue: "asyncio.Queue[SttResult]" = asyncio.Queue(maxsize=qsize)
-        self.translate_out_queue: "asyncio.Queue[TranslateResult]" = asyncio.Queue(maxsize=qsize)
+        self.stt_out_queue: "asyncio.Queue[Phrase]" = asyncio.Queue(maxsize=qsize)
+        self.translate_out_queue: "asyncio.Queue[Phrase]" = asyncio.Queue(maxsize=qsize)
+        self._remote_out_queue: asyncio.Queue = asyncio.Queue(maxsize=qsize)
 
         self.captures: Dict[str, AudioCapture] = {}
         self.players: Dict[str, AudioPlayer] = {}
         self.vads: Dict[str, VADProcessor] = {}
-        self._route_cfg = {r["name"]: r for r in self.routes}
-        self._any_speaking = any(r.get("speak", True) for r in self.routes)
 
         remote_cfg = cfg.get("remote") or {}
-        use_remote = remote_cfg.get("pipeline") or remote_cfg.get("stt") or remote_cfg.get("tts")
-        session = RemoteSession(cfg) if use_remote else None
+        self.remote = RemotePipeline(cfg) if remote_cfg.get("pipeline") else None
         self.transcriber = None
         self.translator = None
-        self.remote_voice = None
         self.voice_cloner = None
         self.voice_converter = None
-        # remote.pipeline: the whole STT -> LLM -> TTS -> RVC chain runs on the
-        # server in one request per utterance; remote.stt / remote.tts are ignored.
-        self.remote_pipeline = RemotePipeline(cfg, session) if remote_cfg.get("pipeline") else None
-        self._remote_out_queue: asyncio.Queue = asyncio.Queue(maxsize=qsize)
-        self._remote_executor = ThreadPoolExecutor(
+        if self.remote is not None:
             # Up to this many utterances are on the server at once, so STT of the
             # next one overlaps TTS of the previous (the server locks per stage).
-            max_workers=int(remote_cfg.get("max_in_flight", 3)), thread_name_prefix="remote",
-        )
-        if self.remote_pipeline is None:
-            self.transcriber = (RemoteTranscriber(cfg, session) if remote_cfg.get("stt")
-                                else create_transcriber(cfg))
+            self._remote_executor = ThreadPoolExecutor(
+                max_workers=int(remote_cfg.get("max_in_flight", 3)), thread_name_prefix="remote")
+            self._executors = [self._remote_executor]
+        else:
+            self.transcriber = create_transcriber(cfg)
             self.translator = Translator(cfg)
-            # Remote TTS covers RVC too (the server applies tts.voice_conversion).
-            self.remote_voice = RemoteVoice(cfg, session) if remote_cfg.get("tts") else None
-            if self.remote_voice is None:
+            if self._any_speaking:
                 self.voice_cloner = VoiceCloner(cfg, transcribe_fn=self.transcriber.transcribe)
                 self.voice_converter = VoiceConverter.from_config(cfg)
-
-        # One thread each: a single Metal/MPS context must not be used concurrently.
-        self._stt_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
-        self._tts_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
+            # One thread each: a single Metal/MPS context must not be used concurrently.
+            self._stt_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stt")
+            self._tts_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tts")
+            self._executors = [self._stt_executor, self._tts_executor]
         self._tasks: List[asyncio.Task] = []
 
     # ---- setup ------------------------------------------------------------
     def load_models(self) -> None:
-        if self.remote_pipeline is not None:
-            self.remote_pipeline.load(speaking=self._any_speaking)  # the server warmed up at startup
+        if self.remote is not None:
+            self.remote.load(speaking=self._any_speaking)  # the server warmed up at startup
             return
         logger.info("Loading models (first run can take a while - downloading weights)...")
         self.transcriber.load()
-        if self._any_speaking and self.remote_voice is not None:
-            self.remote_voice.load()  # the server warmed its models up at startup
-        elif self._any_speaking:
+        if self.voice_cloner is not None:
             self.voice_cloner.load()
             self._warmup_tts()
             if self.voice_converter is not None:
@@ -168,10 +148,8 @@ class Pipeline:
         """
         seen: set = set()
         for route in self.routes:
-            if not route.get("speak", True):
-                continue
-            ref = route["voice_reference"]
-            if ref in seen:
+            ref = route.get("voice_reference", "")
+            if not route.get("speak", True) or ref in seen:
                 continue
             seen.add(ref)
             logger.info("Warming up TTS voice reference: %s", ref)
@@ -179,9 +157,7 @@ class Pipeline:
                 # Warm up in the language the TTS will actually speak: a Russian
                 # phrase through an English-only engine (Kokoro) only produces
                 # phonemizer "words count mismatch" warnings.
-                self.voice_cloner.synthesize(
-                    _WARMUP_TEXT, "en", ref, route.get("voice_reference_text", "")
-                )
+                self.voice_cloner.synthesize(WARMUP_TEXT, "en", ref, route.get("voice_reference_text", ""))
             except Exception:
                 logger.exception("TTS warm-up failed for %s", ref)
 
@@ -224,61 +200,12 @@ class Pipeline:
         for player in self.players.values():
             player.stop()
 
-    # ---- pipeline stages ----------------------------------------------------
-    async def _vad_stage(self, route: str) -> None:
-        await self.vads[route].run(self.frame_queues[route])
+    # ---- helpers ------------------------------------------------------------
+    def _speak(self, route: str) -> bool:
+        return self._route_cfg[route].get("speak", True)
 
-    async def _stt_stage(self) -> None:
-        loop = asyncio.get_running_loop()
-        while True:
-            utt = await self.utterance_queue.get()
-            try:
-                text, lang = await loop.run_in_executor(
-                    self._stt_executor, self.transcriber.transcribe, utt.audio
-                )
-            except Exception:
-                logger.exception("[%s] STT failed on utterance #%d", utt.route, utt.utterance_id)
-                continue
-            utt.tracker.mark("stt")
-            if not text.strip():
-                continue
-            reason = self.transcriber.reject_reason(text, lang)
-            if reason:
-                logger.info("[%s] dropped STT(%s) %r: %s", utt.route, lang, text, reason)
-                continue
-            logger.info("[%s] STT(%s): %s", utt.route, lang, text)
-            await self.stt_out_queue.put(
-                SttResult(route=utt.route, utterance_id=utt.utterance_id, text=text, lang=lang, tracker=utt.tracker)
-            )
-
-    async def _translate_stage(self) -> None:
-        while True:
-            item = await self.stt_out_queue.get()
-            translated, tgt_lang = await self.translator.translate(item.text, item.lang)
-            item.tracker.mark("llm")
-            if not translated.strip():
-                continue
-            logger.info("[%s] LLM(%s): %s", item.route, tgt_lang, translated)
-            if not self._route_cfg[item.route].get("speak", True):
-                # text-only route: the console line above is the deliverable,
-                # no TTS / playback. Close the timeline here (TTS 0ms).
-                item.tracker.mark("tts")
-                logger.info(item.tracker.report(extra=f'"{translated}"'))
-                continue
-            await self.translate_out_queue.put(
-                TranslateResult(route=item.route, utterance_id=item.utterance_id,
-                                 text=translated, lang=tgt_lang, tracker=item.tracker)
-            )
-
-    async def _tts_stage(self) -> None:
-        while True:
-            item = await self.translate_out_queue.get()
-            player = self.players[item.route]
-            speed = adaptive_speed_factor(self.cfg.tts.get("adaptive_speed"), player.queued_seconds)
-            audio = await self._voice(item, speed)
-            if audio is None:
-                continue
-            self._play(item.route, item.tracker, audio, item.text, speed)
+    def _speed(self, route: str) -> float:
+        return adaptive_speed_factor(self.cfg.tts.get("adaptive_speed"), self.players[route].queued_seconds)
 
     def _play(self, route: str, tracker: LatencyTracker, audio: np.ndarray, text: str, speed: float) -> None:
         player = self.players[route]
@@ -292,6 +219,74 @@ class Pipeline:
             logger.warning("[%s] translation is %.1fs behind - pause briefly to let it catch up",
                            route, ahead_s)
 
+    # ---- local stages -----------------------------------------------------
+    async def _vad_stage(self, route: str) -> None:
+        await self.vads[route].run(self.frame_queues[route])
+
+    async def _stt_stage(self) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            utt = await self.utterance_queue.get()
+            forced = self._route_cfg[utt.route].get("stt_language") or None
+            try:
+                text, lang = await loop.run_in_executor(
+                    self._stt_executor, self.transcriber.transcribe, utt.audio, forced
+                )
+            except Exception:
+                logger.exception("[%s] STT failed on utterance #%d", utt.route, utt.utterance_id)
+                continue
+            utt.tracker.mark("stt")
+            if not text.strip():
+                continue
+            reason = self.transcriber.reject_reason(text, lang, forced=bool(forced))
+            if reason:
+                logger.info("[%s] dropped STT(%s) %r: %s", utt.route, lang, text, reason)
+                continue
+            logger.info("[%s] STT(%s): %s", utt.route, lang, text)
+            await self.stt_out_queue.put(Phrase(utt.route, utt.utterance_id, text, lang, utt.tracker))
+
+    async def _translate_stage(self) -> None:
+        while True:
+            item = await self.stt_out_queue.get()
+            translated, tgt_lang = await self.translator.translate(
+                item.text, item.lang, self._route_cfg[item.route].get("target_lang") or None)
+            item.tracker.mark("llm")
+            if not translated.strip():
+                continue
+            logger.info("[%s] LLM(%s): %s", item.route, tgt_lang, translated)
+            if not self._speak(item.route):
+                # text-only route: the console line above is the deliverable.
+                item.tracker.mark("tts")
+                logger.info(item.tracker.report(extra=f'"{translated}"'))
+                continue
+            await self.translate_out_queue.put(Phrase(item.route, item.utterance_id, translated,
+                                                      tgt_lang, item.tracker))
+
+    async def _tts_stage(self) -> None:
+        loop = asyncio.get_running_loop()
+        while True:
+            item = await self.translate_out_queue.get()
+            rcfg = self._route_cfg[item.route]
+            speed = self._speed(item.route)
+            try:
+                audio = await loop.run_in_executor(
+                    self._tts_executor, self.voice_cloner.synthesize, item.text, item.lang,
+                    rcfg.get("voice_reference", ""), rcfg.get("voice_reference_text", ""), speed,
+                )
+            except Exception:
+                logger.exception("[%s] TTS failed on utterance #%d", item.route, item.utterance_id)
+                continue
+            item.tracker.mark("tts")
+            if self.voice_converter is not None and audio.size:
+                try:
+                    audio = await loop.run_in_executor(self._tts_executor, self.voice_converter.convert, audio)
+                except Exception:
+                    # Better to be heard in the plain TTS voice than not at all.
+                    logger.exception("[%s] RVC failed on utterance #%d - playing unconverted TTS",
+                                     item.route, item.utterance_id)
+                item.tracker.mark("vc")
+            self._play(item.route, item.tracker, audio, item.text, speed)
+
     # ---- remote.pipeline: one request per utterance ---------------------------
     async def _remote_submit_stage(self) -> None:
         """Send each utterance to the server as soon as the VAD closes it."""
@@ -299,15 +294,14 @@ class Pipeline:
         while True:
             utt = await self.utterance_queue.get()
             rcfg = self._route_cfg[utt.route]
-            speak = rcfg.get("speak", True)
-            speed = 1.0
-            if speak:
-                speed = adaptive_speed_factor(self.cfg.tts.get("adaptive_speed"),
-                                              self.players[utt.route].queued_seconds)
-            future = loop.run_in_executor(
-                self._remote_executor, self.remote_pipeline.process, utt.audio, speak, speed,
-                rcfg.get("voice_reference", ""), rcfg.get("voice_reference_text", ""),
-            )
+            speak = self._speak(utt.route)
+            speed = self._speed(utt.route) if speak else 1.0
+            future = loop.run_in_executor(self._remote_executor, functools.partial(
+                self.remote.process, utt.audio, speak=speak, speed_factor=speed,
+                voice_reference=rcfg.get("voice_reference", ""),
+                voice_reference_text=rcfg.get("voice_reference_text", ""),
+                language=rcfg.get("stt_language"), target_lang=rcfg.get("target_lang"),
+            ))
             # Results are consumed in submission order, so playback order holds
             # even if a short phrase comes back before a long one.
             await self._remote_out_queue.put((utt, speak, speed, future))
@@ -342,55 +336,8 @@ class Pipeline:
             logger.info("[%s] LLM(%s): %s", utt.route, res.tgt_lang, res.translation)
             if not speak:
                 logger.info(utt.tracker.report(extra=f'"{res.translation}"'))
-                continue
-            if res.audio.size:
+            elif res.audio.size:
                 self._play(utt.route, utt.tracker, res.audio, res.translation, speed)
-
-    async def _voice(self, item: TranslateResult, speed: float) -> Optional[np.ndarray]:
-        """TTS (+ optional RVC) for one translation; None if synthesis failed."""
-        if self.remote_voice is not None:
-            return await self._voice_remote(item, speed)
-        loop = asyncio.get_running_loop()
-        rcfg = self._route_cfg[item.route]
-        try:
-            audio = await loop.run_in_executor(
-                self._tts_executor, self.voice_cloner.synthesize,
-                item.text, item.lang, rcfg["voice_reference"], rcfg.get("voice_reference_text", ""), speed,
-            )
-        except Exception:
-            logger.exception("[%s] TTS failed on utterance #%d", item.route, item.utterance_id)
-            return None
-        item.tracker.mark("tts")
-        if self.voice_converter is not None and audio.size:
-            try:
-                audio = await loop.run_in_executor(self._tts_executor, self.voice_converter.convert, audio)
-            except Exception:
-                # Better to be heard in the plain TTS voice than not at all.
-                logger.exception("[%s] RVC failed on utterance #%d - playing unconverted TTS",
-                                 item.route, item.utterance_id)
-            item.tracker.mark("vc")
-        return audio
-
-    async def _voice_remote(self, item: TranslateResult, speed: float) -> Optional[np.ndarray]:
-        """TTS + RVC in one request to inference_server.py."""
-        loop = asyncio.get_running_loop()
-        rcfg = self._route_cfg[item.route]
-        try:
-            audio, vc_s = await loop.run_in_executor(
-                self._tts_executor, self.remote_voice.synthesize,
-                item.text, item.lang, rcfg["voice_reference"], rcfg.get("voice_reference_text", ""), speed,
-            )
-        except Exception:
-            logger.exception("[%s] remote TTS failed on utterance #%d", item.route, item.utterance_id)
-            return None
-        done = time.perf_counter()
-        if vc_s is None:
-            item.tracker.mark_at("tts", done)
-        else:
-            # Network time is counted in TTS; VC is the server-side RVC time.
-            item.tracker.mark_at("tts", done - vc_s)
-            item.tracker.mark_at("vc", done)
-        return audio
 
     # ---- run --------------------------------------------------------------
     async def run(self) -> None:
@@ -399,15 +346,12 @@ class Pipeline:
         self.load_models()
         self.start_audio()
 
-        for route in self.routes:
-            self._tasks.append(asyncio.create_task(self._vad_stage(route["name"]), name=f"vad:{route['name']}"))
-        if self.remote_pipeline is not None:
-            self._tasks.append(asyncio.create_task(self._remote_submit_stage(), name="remote-submit"))
-            self._tasks.append(asyncio.create_task(self._remote_play_stage(), name="remote-play"))
+        stages = [self._vad_stage(route["name"]) for route in self.routes]
+        if self.remote is not None:
+            stages += [self._remote_submit_stage(), self._remote_play_stage()]
         else:
-            self._tasks.append(asyncio.create_task(self._stt_stage(), name="stt"))
-            self._tasks.append(asyncio.create_task(self._translate_stage(), name="translate"))
-            self._tasks.append(asyncio.create_task(self._tts_stage(), name="tts"))
+            stages += [self._stt_stage(), self._translate_stage(), self._tts_stage()]
+        self._tasks = [asyncio.create_task(stage) for stage in stages]
 
         logger.info("Pipeline running. Active routes: %s", ", ".join(r["name"] for r in self.routes))
         await asyncio.gather(*self._tasks)
@@ -420,9 +364,8 @@ class Pipeline:
         self.stop_audio()
         if self.voice_converter is not None:
             self.voice_converter.close()
-        self._stt_executor.shutdown(wait=False)
-        self._tts_executor.shutdown(wait=False)
-        self._remote_executor.shutdown(wait=False)
+        for executor in self._executors:
+            executor.shutdown(wait=False)
 
 
 async def amain() -> None:

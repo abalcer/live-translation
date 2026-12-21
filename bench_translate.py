@@ -37,7 +37,7 @@ import time
 
 import requests
 
-from src.translator import _THINK_BLOCK, DIRECTION_KEY, system_prompt
+from src.translator import DIRECTION_KEY, Translator, clean_response, ollama_payload, system_prompt
 from src.utils import load_config
 
 # Mix of short/long, RU/UA, fragments, numbers and terms - typical call speech.
@@ -46,38 +46,25 @@ DEFAULT_PHRASES = [
     ("ru", "Давайте обсудим план на следующий квартал."),
     ("ru", "Я думаю, что нам нужно перенести релиз на две недели, потому что тестирование ещё не закончено."),
     ("ru", "ну вот, и потом"),
-    ("ua", "Добрий день, мене чути?"),
-    ("ua", "Бюджет проєкту становить сто двадцять тисяч доларів."),
-    ("ua", "Можете поділитися екраном, будь ласка?"),
-    ("ua", "Ми інтегрували Kubernetes і тепер деплой займає близько п'яти хвилин."),
+    ("uk", "Добрий день, мене чути?"),
+    ("uk", "Бюджет проєкту становить сто двадцять тисяч доларів."),
+    ("uk", "Можете поділитися екраном, будь ласка?"),
+    ("uk", "Ми інтегрували Kubernetes і тепер деплой займає близько п'яти хвилин."),
 ]
 
 NS = 1e-9  # Ollama reports durations in nanoseconds
 
 
 def call(cfg, model: str, system: str, prompt: str) -> dict:
-    """One /api/generate request with the same payload as Translator._call_ollama."""
-    payload = {
-        "model": model,
-        "system": system,
-        "prompt": prompt,
-        "stream": False,
-        "think": False,
-        "keep_alive": cfg.translation.keep_alive,
-        "options": {
-            "temperature": cfg.translation.temperature,
-            "num_predict": cfg.translation.num_predict,
-            "num_ctx": cfg.translation.get("num_ctx", 4096),
-        },
-    }
+    """One /api/generate request with the same payload as the live pipeline."""
+    payload = ollama_payload(cfg, model, system, prompt)
     t0 = time.perf_counter()
     resp = requests.post(cfg.translation.endpoint, json=payload, timeout=cfg.translation.timeout_s * 5)
     wall = time.perf_counter() - t0
     resp.raise_for_status()
     data = resp.json()
-    text = _THINK_BLOCK.sub("", data.get("response") or "").strip().strip('"').strip("«»").strip()
     return {
-        "text": text,
+        "text": clean_response(data.get("response")),
         "wall": wall,
         "load": data.get("load_duration", 0) * NS,
         "prompt": data.get("prompt_eval_duration", 0) * NS,
@@ -87,10 +74,9 @@ def call(cfg, model: str, system: str, prompt: str) -> dict:
     }
 
 
-def build(cfg, lang: str, text: str):
-    tgt = dict(cfg.translation.direction_map).get(lang, "en")
-    key = DIRECTION_KEY.get((lang, tgt), "ru_to_en")
-    return system_prompt(key, cfg.translation.get("style", "faithful")), f"Text to translate:\n{text}"
+def build(translator: Translator, lang: str, text: str):
+    key = DIRECTION_KEY.get((lang, translator.target_lang(lang)), "ru_to_en")
+    return system_prompt(key, translator.style), f"Text to translate:\n{text}"
 
 
 def load_phrases(path: str | None, default_lang: str):
@@ -113,13 +99,14 @@ def main() -> int:
     cfg = load_config(args.config)
     models = args.models or [cfg.translation.model]
     phrases = load_phrases(args.file, args.src_lang)
+    translator = Translator(cfg)  # only for the target language and prompt style
 
     summary = []
     for model in models:
         print(f"\n=== {model} ===")
         try:
             # Warm-up: loads the model into memory; its load time is reported separately.
-            sys_p, prompt = build(cfg, *phrases[0])
+            sys_p, prompt = build(translator, *phrases[0])
             warm = call(cfg, model, sys_p, prompt)
         except requests.RequestException as exc:
             print(f"  skipped: {exc}  (is it pulled? `ollama pull {model}`)")
@@ -128,7 +115,7 @@ def main() -> int:
 
         rows = []
         for lang, text in phrases:
-            sys_p, prompt = build(cfg, lang, text)
+            sys_p, prompt = build(translator, lang, text)
             runs = [call(cfg, model, sys_p, prompt) for _ in range(args.runs)]
             rows.extend(runs)
             if not args.quiet:

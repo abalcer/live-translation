@@ -40,6 +40,9 @@ _MAX_HASH_SEED = 2**32 - 1
 
 logger = logging.getLogger("live-translation.tts")
 
+# Spoken at startup to load weights and compile kernels before the first phrase.
+WARMUP_TEXT = "Testing, one, two, three."
+
 XTTS_LANG_MAP = {"en": "en", "ru": "ru"}
 XTTS_MODEL = "tts_models/multilingual/multi-dataset/xtts_v2"
 F5_CROSS_FADE_S = 0.1

@@ -57,8 +57,9 @@ cat <<'EOF'
     2. Click "+" -> "Create Multi-Output Device".
        Check both your real output (e.g. "MacBook Pro Speakers") and
        "BlackHole 2ch". This lets Meet's incoming audio also reach
-       BlackHole 2ch, which this app captures as `meet_input`.
-    3. While on a call, set macOS System Sound Output to that Multi-Output
+       BlackHole 2ch, which the incoming route captures as `meet_capture`
+       (text-only translation of the remote party).
+    3. In Google Meet's audio settings, set Speaker = that Multi-Output
        Device.
     4. In Google Meet's audio settings, set Microphone = "BlackHole 16ch".
        This app writes the translated + cloned voice there as `meet_output`.

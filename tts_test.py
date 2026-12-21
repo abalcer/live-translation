@@ -36,7 +36,7 @@ Common options:
     --ref-text TEXT    transcript of the reference clip (F5-TTS); auto-detected
                        from <ref>.txt sidecar or Whisper if omitted
     --lang CODE        language hint, used by XTTSv2 (default: ru, or en with --translate)
-    --engine NAME      f5_tts | xtts_v2  (default: config tts.engine)
+    --engine NAME      f5_tts | xtts_v2 | say | kokoro  (default: config tts.engine)
     --nfe-step N       F5-TTS denoising steps override (quality/speed knob)
     --speed X          F5-TTS speaking rate override
     --per-line         synthesize each non-empty line separately
@@ -44,13 +44,11 @@ Common options:
     --out PATH         output WAV path (default: logs/tts_test_<ts>.wav)
     --no-save          play straight to the speaker, do not write a WAV file
     --no-play          do not play the result through the speakers (write file only)
-    --device NAME      playback output device (substring match;
-                       default: config audio.devices.monitor_output)
+    --device NAME      playback output device (substring match; default: system output)
 """
 from __future__ import annotations
 
 import argparse
-import asyncio
 import sys
 import time
 from pathlib import Path
@@ -87,13 +85,7 @@ def translate_to_english(cfg, text: str, src_lang: str) -> str:
     """Run the text through the same Ollama translator the live pipeline uses."""
     from src.translator import Translator
 
-    translator = Translator(cfg)
-
-    async def _run() -> str:
-        out, _ = await translator.translate(text, src_lang)
-        return out
-
-    translated = asyncio.run(_run())
+    translated, _ = Translator(cfg).translate_sync(text, src_lang, "en")
     if not translated:
         sys.exit(
             "Translation returned empty (is Ollama running and the model pulled?). "
@@ -163,19 +155,18 @@ def synthesize(cloner, text: str, lang: str, ref: str, ref_text: str,
     return np.concatenate(chunks)
 
 
-def play(wav: np.ndarray, sample_rate: int, cfg, device_override: str | None) -> None:
+def play(wav: np.ndarray, sample_rate: int, device_override: str | None) -> None:
     import sounddevice as sd
 
     from src.audio_stream import find_device_index
 
-    name = device_override or cfg.audio.devices.get("monitor_output")
     label = "system default"
-    if name:
+    if device_override:
         try:
-            sd.default.device = (None, find_device_index(name, "output"))
-            label = name
+            sd.default.device = (None, find_device_index(device_override, "output"))
+            label = device_override
         except RuntimeError as exc:
-            print(f"(playback device '{name}' not found, using system default)\n{exc}")
+            print(f"(playback device '{device_override}' not found, using system default)\n{exc}")
 
     print(f"playing on: {label}")
     sd.play(wav, sample_rate)
@@ -194,7 +185,7 @@ def main() -> None:
     p.add_argument("--ref", help="Voice reference WAV (default: first route's voice_reference).")
     p.add_argument("--ref-text", default="", help="Transcript of the reference clip (F5-TTS).")
     p.add_argument("--lang", help="Language hint for XTTSv2 (default: ru, or en with --translate).")
-    p.add_argument("--engine", choices=["f5_tts", "xtts_v2"], help="Override tts.engine.")
+    p.add_argument("--engine", choices=["f5_tts", "xtts_v2", "say", "kokoro"], help="Override tts.engine.")
     p.add_argument("--nfe-step", type=int, help="Override F5-TTS nfe_step.")
     p.add_argument("--speed", type=float, help="Override tts.f5_tts.speed.")
     p.add_argument("--per-line", action="store_true", help="Synthesize each line separately.")
@@ -261,7 +252,7 @@ def main() -> None:
         print(f"\ntotal: {total:.2f}s synth for {audio_dur:.2f}s audio  ->  {out_path}")
 
     if not args.no_play:
-        play(wav, sample_rate, cfg, args.device)
+        play(wav, sample_rate, args.device)
 
 
 if __name__ == "__main__":

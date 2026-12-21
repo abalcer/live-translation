@@ -1,7 +1,7 @@
 """
-Async client for a local Ollama server that performs strict, instant
-RU<->EN translation with no meta-commentary - built for a simultaneous
-interpretation pipeline where every extra word is added latency.
+Client for an Ollama server that performs strict, instant RU/UK <-> EN
+translation with no meta-commentary - built for a simultaneous interpretation
+pipeline where every extra word is added latency.
 """
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import logging
 import re
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from typing import Deque, Tuple
+from typing import Deque, Dict, Optional, Tuple
 
 import requests
 
@@ -33,7 +33,7 @@ SYSTEM_PROMPTS = {
         "- If the input is empty, noise, or a non-lexical filler, output an "
         "empty string and nothing else."
     ),
-    "en_to_ua": (
+    "en_to_uk": (
         "Ти — професійний синхронний перекладач на відеодзвінку. "
         "Переклади англійський текст користувача природною, вільною "
         "українською мовою.\n"
@@ -105,16 +105,40 @@ def system_prompt(key: str, style: str = "faithful") -> str:
 
 DIRECTION_KEY = {
     ("ru", "en"): "ru_to_en",
-    ("ua", "en"): "ru_to_en",   # Whisper reports Ukrainian as "ua"/"uk";
-    ("uk", "en"): "ru_to_en",   # the ru->en prompt handles it well enough
+    ("uk", "en"): "ru_to_en",   # Whisper's code for Ukrainian; the ru->en prompt handles it well
     ("en", "ru"): "en_to_ru",
-    ("en", "ua"): "en_to_ua",
-    ("en", "uk"): "en_to_ua",
+    ("en", "uk"): "en_to_uk",
 }
 
 # Reasoning models (Qwen3.5, DeepSeek-R1, ...) may still wrap their answer in a
 # <think>...</think> block even when asked not to - strip it before use.
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def ollama_payload(cfg, model: str, system: str, prompt: str) -> dict:
+    """Body of POST /api/generate with the generation options from config.yaml translation."""
+    tcfg = cfg.translation
+    return {
+        "model": model,
+        "system": system,
+        "prompt": prompt,
+        "stream": False,
+        # Disable chain-of-thought on reasoning models (Qwen3.5 etc.):
+        # otherwise it burns the num_predict budget and blows the latency
+        # budget on every utterance. No-op on non-thinking models.
+        "think": False,
+        "keep_alive": tcfg.keep_alive,
+        "options": {
+            "temperature": tcfg.temperature,
+            "num_predict": tcfg.num_predict,
+            "num_ctx": tcfg.get("num_ctx", 4096),
+        },
+    }
+
+
+def clean_response(text: str) -> str:
+    """Model output without a <think> block and wrapping quotes."""
+    return _THINK_BLOCK.sub("", text or "").strip().strip('"').strip("«»").strip()
 
 
 class Translator:
@@ -132,11 +156,13 @@ class Translator:
             max_workers=1,
             thread_name_prefix="translate",
         )
-        # Recent (source, translation) pairs, kept only for terminology
-        # consistency hints - never re-translated themselves.
-        self._context: Deque[Tuple[str, str]] = deque(maxlen=6)
+        # Last (source, translation) pairs per direction, kept only for
+        # terminology consistency hints - never re-translated themselves.
+        # Per direction so an en->uk route does not feed Ukrainian hints into
+        # the uk->en prompt and vice versa.
+        self._context: Dict[Tuple[str, str], Deque[Tuple[str, str]]] = {}
 
-    def _target_lang(self, src_lang: str) -> str:
+    def target_lang(self, src_lang: str) -> str:
         return self.direction_map.get(src_lang, "en" if src_lang != "en" else "ru")
 
     def _build_prompt(self, text: str, src_lang: str, tgt_lang: str) -> Tuple[str, str]:
@@ -144,9 +170,9 @@ class Translator:
         system = system_prompt(key, self.style)
 
         context_block = ""
-        if self._context:
-            recent = list(self._context)[-3:]
-            lines = "\n".join(f"- {s} -> {t}" for s, t in recent)
+        context = self._context.get((src_lang, tgt_lang))
+        if context:
+            lines = "\n".join(f"- {s} -> {t}" for s, t in context)
             context_block = (
                 "Recent conversation context (for terminology consistency "
                 f"only, do not re-translate it):\n{lines}\n\n"
@@ -155,36 +181,24 @@ class Translator:
         return system, prompt
 
     def _call_ollama(self, system: str, prompt: str) -> str:
-        payload = {
-            "model": self.model,
-            "system": system,
-            "prompt": prompt,
-            "stream": False,
-            # Disable chain-of-thought on reasoning models (Qwen3.5 etc.):
-            # otherwise it burns the num_predict budget and blows the latency
-            # budget on every utterance. No-op on non-thinking models.
-            "think": False,
-            "keep_alive": self.cfg.translation.keep_alive,
-            "options": {
-                "temperature": self.cfg.translation.temperature,
-                "num_predict": self.cfg.translation.num_predict,
-                "num_ctx": self.cfg.translation.get("num_ctx", 4096),
-            },
-        }
+        payload = ollama_payload(self.cfg, self.model, system, prompt)
         resp = requests.post(self.endpoint, json=payload, timeout=self.timeout)
         resp.raise_for_status()
-        data = resp.json()
-        return (data.get("response") or "").strip()
+        return clean_response(resp.json().get("response"))
 
-    async def translate(self, text: str, src_lang: str) -> Tuple[str, str]:
-        """Returns (translated_text, target_lang). Empty text in -> empty text out."""
+    async def translate(self, text: str, src_lang: str,
+                        tgt_lang: Optional[str] = None) -> Tuple[str, str]:
+        """
+        Returns (translated_text, target_lang). Empty text in -> empty text out.
+        `tgt_lang` (a route's target_lang) overrides translation.direction_map.
+        """
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, self.translate_sync, text, src_lang)
+        return await loop.run_in_executor(self._executor, self.translate_sync, text, src_lang, tgt_lang)
 
-    def translate_sync(self, text: str, src_lang: str) -> Tuple[str, str]:
+    def translate_sync(self, text: str, src_lang: str, tgt_lang: Optional[str] = None) -> Tuple[str, str]:
         """Blocking translate() for callers that already run in a worker thread (inference_server.py)."""
         text = text.strip()
-        tgt_lang = self._target_lang(src_lang)
+        tgt_lang = tgt_lang or self.target_lang(src_lang)
         if not text:
             return "", tgt_lang
 
@@ -195,7 +209,6 @@ class Translator:
             logger.error("Ollama request failed (%s): %s", self.endpoint, exc)
             return "", tgt_lang
 
-        translated = _THINK_BLOCK.sub("", translated).strip().strip('"').strip("«»").strip()
         if translated:
-            self._context.append((text, translated))
+            self._context.setdefault((src_lang, tgt_lang), deque(maxlen=3)).append((text, translated))
         return translated, tgt_lang

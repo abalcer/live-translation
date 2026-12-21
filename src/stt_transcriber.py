@@ -33,7 +33,7 @@ def _normalize(text: str) -> str:
 
 
 def create_transcriber(cfg) -> "Transcriber":
-    """Transcriber for cfg.stt.engine ("remote" is handled by src.remote_client)."""
+    """Transcriber for cfg.stt.engine."""
     engine = cfg.stt.get("engine", "mlx_whisper")
     if engine == "mlx_whisper":
         return Transcriber(cfg)
@@ -66,12 +66,17 @@ class Transcriber:
         self._language_probs(dummy)
         logger.info("mlx-whisper ready: %s", self.model_repo)
 
-    def transcribe(self, audio: np.ndarray) -> Tuple[str, str]:
-        """Returns (text, language_code)."""
+    def transcribe(self, audio: np.ndarray, language: Optional[str] = None) -> Tuple[str, str]:
+        """
+        Returns (text, language_code). `language` forces Whisper to that
+        language: no detection pass and no retry (a route's stt_language).
+        """
         if not self._loaded():
             raise RuntimeError("Transcriber.load() must be called before transcribe()")
 
         audio = np.asarray(audio, dtype=np.float32)
+        if language:
+            return self._run(audio, language)
         text, lang = self._run(audio, None)
         if self.accept_languages and lang not in self.accept_languages:
             # Speech played through a speaker or with a bad mic is sometimes
@@ -120,7 +125,7 @@ class Transcriber:
         _, probs = model.detect_language(segment)
         return probs
 
-    def reject_reason(self, text: str, lang: str) -> Optional[str]:
+    def reject_reason(self, text: str, lang: str, forced: bool = False) -> Optional[str]:
         """
         Why a transcript should not be translated, or None to keep it.
 
@@ -128,12 +133,13 @@ class Transcriber:
         "Продолжение следует...", subtitle credits) with no_speech_prob ~0 and
         a normal avg_logprob, so its own confidence scores cannot catch it.
         Noise is almost always detected as "en", hence the language filter
-        (transcribe() has already retried plausible ru/uk speech).
+        (transcribe() has already retried plausible ru/uk speech). A forced
+        language (`forced`, the route's stt_language) skips that filter.
         """
         norm = _normalize(text)
         if not norm:
             return "no words"
-        if self.accept_languages and lang not in self.accept_languages:
+        if not forced and self.accept_languages and lang not in self.accept_languages:
             return f"language {lang!r} not in stt.accept_languages"
         if norm in self.drop_exact:
             return "known Whisper hallucination"

@@ -6,8 +6,6 @@ runs the VAD and plays the translation into BlackHole.
     POST /translate (config.yaml remote.pipeline) - the whole chain, one request:
         Mac: mic -> VAD -> utterance --LAN--> PC: STT -> Ollama -> TTS -> RVC
         Mac: BlackHole <- player <--LAN-- audio + texts
-    POST /stt, /tts (remote.stt / remote.tts) - single stages; the Mac then
-        calls Ollama itself in between.
 
 Reads the same config.yaml as main.py, with `server.overrides` deep-merged
 over it (CUDA device, faster-whisper model, Applio location on the PC).
@@ -16,7 +14,7 @@ The wire format is documented in src/remote_client.py.
 Run on the PC:
     .venv-server\\Scripts\\activate
     python inference_server.py              # all stages from config.yaml
-    python inference_server.py --no-tts     # STT only
+    python inference_server.py --no-tts     # text only (routes with speak: false)
 """
 from __future__ import annotations
 
@@ -36,7 +34,7 @@ import numpy as np
 
 from src.stt_transcriber import create_transcriber
 from src.translator import Translator
-from src.tts_cloner import VoiceCloner
+from src.tts_cloner import WARMUP_TEXT, VoiceCloner
 from src.utils import SAMPLE_RATE, TTS_SAMPLE_RATE, DotDict, load_config, setup_logging
 from src.voice_converter import VoiceConverter
 
@@ -44,7 +42,6 @@ logger = logging.getLogger("live-translation.server")
 
 _ROOT = Path(__file__).resolve().parent
 _REFERENCE_DIR = "reference"  # voice samples the clients may name
-_WARMUP_TEXT = "Testing, one, two, three."
 _MAX_BODY = 64 * 1024 * 1024  # 64 MB: far above any utterance (15 s @ 16 kHz = 960 KB)
 
 
@@ -67,26 +64,23 @@ def server_config(path: str = "config.yaml") -> DotDict:
 class Models:
     """Loaded models plus one lock per GPU stage (each model serves one call at a time)."""
 
-    def __init__(self, cfg, stt: bool, tts: bool):
+    def __init__(self, cfg, tts: bool):
         self.cfg = cfg
-        self.transcriber = create_transcriber(cfg) if stt else None
-        # Only /translate uses it. It keeps the last phrases as terminology
-        # context, shared by every client of this server.
-        self.translator = Translator(cfg) if stt else None
+        self.transcriber = create_transcriber(cfg)
+        # Keeps the last phrases as terminology context, shared by every client.
+        self.translator = Translator(cfg)
         self.voice_cloner = None
         self.voice_converter = None
         if tts:
-            # F5-TTS auto-captions its reference clip with the local STT, if loaded.
-            self.voice_cloner = VoiceCloner(
-                cfg, transcribe_fn=self.transcriber.transcribe if self.transcriber else None)
+            # F5-TTS auto-captions its reference clip with the STT.
+            self.voice_cloner = VoiceCloner(cfg, transcribe_fn=self.transcriber.transcribe)
             self.voice_converter = VoiceConverter.from_config(cfg)
         self.stt_lock = threading.Lock()
         self.tts_lock = threading.Lock()
         self.reference_dir = (_ROOT / _REFERENCE_DIR).resolve()
 
     def load(self) -> None:
-        if self.transcriber is not None:
-            self.transcriber.load()
+        self.transcriber.load()
         if self.voice_cloner is not None:
             self.voice_cloner.load()
             speech = self._warmup_tts()
@@ -102,7 +96,7 @@ class Models:
         route = next((r for r in self.cfg.routes if r.get("speak", True)), {})
         ref = route.get("voice_reference", "")
         try:
-            return self.voice_cloner.synthesize(_WARMUP_TEXT, "en", self.reference_path(ref),
+            return self.voice_cloner.synthesize(WARMUP_TEXT, "en", self.reference_path(ref),
                                                 route.get("voice_reference_text", ""))
         except FileNotFoundError as exc:
             logger.warning("TTS warm-up skipped: %s", exc)
@@ -114,22 +108,19 @@ class Models:
 
     def health(self) -> dict:
         return {
-            "stt": f"{self.cfg.stt.engine}:{self.cfg.stt.model}" if self.transcriber else None,
+            "stt": f"{self.cfg.stt.engine}:{self.cfg.stt.model}",
             "tts": self.cfg.tts.engine if self.voice_cloner else None,
-            "translate": (f"{self.cfg.translation.model} ({self.cfg.translation.get('style', 'faithful')})"
-                          if self.translator else None),
+            "translate": f"{self.cfg.translation.model} ({self.cfg.translation.get('style', 'faithful')})",
             "vc": self.voice_converter is not None,
             "sample_rate": TTS_SAMPLE_RATE,
         }
 
     # ---- stages (called from handler threads) --------------------------------
-    def transcribe(self, audio: np.ndarray) -> Tuple[str, str, float]:
-        """(text, lang, ms of model time - waiting for the lock is not counted)."""
-        if self.transcriber is None:
-            raise ValueError("STT is disabled on this server")
+    def transcribe(self, audio: np.ndarray, language: Optional[str] = None) -> Tuple[str, str, float]:
+        """(text, lang, ms of model time - waiting for the lock is not counted); `language` forces Whisper."""
         with self.stt_lock:
             t0 = time.perf_counter()
-            text, lang = self.transcriber.transcribe(audio)
+            text, lang = self.transcriber.transcribe(audio, language)
             return text, lang, (time.perf_counter() - t0) * 1000
 
     def voice(self, text: str, lang: str, voice_reference: str, reference_text: str,
@@ -176,12 +167,10 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError(f"request body too large ({n} bytes)")
         return self.rfile.read(n) if n else b""
 
-    def _send(self, status: int, body: bytes, content_type: str, headers: Optional[dict] = None):
+    def _send(self, status: int, body: bytes, content_type: str):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        for key, value in (headers or {}).items():
-            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -201,10 +190,6 @@ class Handler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
             if url.path == "/translate":
                 self._translate(body, {k: v[-1] for k, v in parse_qs(url.query).items()})
-            elif url.path == "/stt":
-                self._stt(body)
-            elif url.path == "/tts":
-                self._tts(json.loads(body or b"{}"))
             else:
                 self._json(404, {"error": f"unknown path {self.path}"})
         except (ValueError, FileNotFoundError) as exc:
@@ -213,47 +198,24 @@ class Handler(BaseHTTPRequestHandler):
             logger.exception("%s failed", self.path)
             self._json(500, {"error": f"{type(exc).__name__}: {exc}"})
 
-    def _stt(self, body: bytes) -> None:
-        audio = np.frombuffer(body, dtype="<f4").astype(np.float32)
-        text, lang, ms = self.models.transcribe(audio)
-        logger.info("STT %5.0f ms | %4.1fs audio | %s: %s", ms, audio.size / 16000, lang, text)
-        self._json(200, {"text": text, "lang": lang, "server_ms": round(ms, 1)})
-
-    def _tts(self, req: dict) -> None:
-        m = self.models
-        text = str(req.get("text", ""))
-        audio, tts_ms, vc_ms = m.voice(
-            text, str(req.get("lang", "en")), str(req.get("voice_reference", "")),
-            str(req.get("voice_reference_text", "")), float(req.get("speed_factor", 1.0)),
-        )
-        headers = {"X-TTS-Ms": f"{tts_ms:.1f}"}
-        if vc_ms is not None:
-            headers["X-VC-Ms"] = f"{vc_ms:.1f}"
-        logger.info("TTS %5.0f ms%s | %4.1fs audio | %s", tts_ms,
-                    f" | VC {vc_ms:4.0f} ms" if vc_ms is not None else "",
-                    audio.size / TTS_SAMPLE_RATE, text)
-        self._send(200, np.ascontiguousarray(audio, dtype="<f4").tobytes(),
-                   "application/octet-stream", headers)
-
     def _translate(self, body: bytes, params: dict) -> None:
         """STT -> drop filters -> translation -> TTS + RVC for one utterance (format: src/remote_client.py)."""
         m = self.models
-        if m.translator is None:
-            raise ValueError("STT is disabled on this server")
         audio = np.frombuffer(body, dtype="<f4").astype(np.float32)
         speak = params.get("speak", "1") != "0"
         meta = {"text": "", "lang": "", "dropped": None, "translation": "", "tgt_lang": "",
                 "stt_ms": 0.0, "llm_ms": 0.0, "tts_ms": 0.0, "vc_ms": None}
         out = np.zeros(0, dtype=np.float32)
 
-        text, lang, meta["stt_ms"] = m.transcribe(audio)
+        language = params.get("language") or None
+        text, lang, meta["stt_ms"] = m.transcribe(audio, language)
         meta.update(text=text, lang=lang)
-        reason = m.transcriber.reject_reason(text, lang) if text.strip() else "no words"
+        reason = m.transcriber.reject_reason(text, lang, forced=bool(language)) if text.strip() else "no words"
         if reason:
             meta["dropped"] = reason
         else:
             t0 = time.perf_counter()
-            translation, tgt_lang = m.translator.translate_sync(text, lang)
+            translation, tgt_lang = m.translator.translate_sync(text, lang, params.get("target_lang") or None)
             meta.update(translation=translation, tgt_lang=tgt_lang,
                         llm_ms=(time.perf_counter() - t0) * 1000)
             if translation.strip() and speak:
@@ -277,8 +239,7 @@ def main() -> None:
     p.add_argument("--config", default="config.yaml")
     p.add_argument("--host", help="override server.host")
     p.add_argument("--port", type=int, help="override server.port")
-    p.add_argument("--no-stt", action="store_true", help="do not load STT")
-    p.add_argument("--no-tts", action="store_true", help="do not load TTS / RVC")
+    p.add_argument("--no-tts", action="store_true", help="do not load TTS / RVC (text-only routes)")
     args = p.parse_args()
 
     cfg = server_config(args.config)
@@ -287,7 +248,7 @@ def main() -> None:
     host = args.host or scfg.get("host", "0.0.0.0")
     port = args.port or int(scfg.get("port", 8765))
 
-    models = Models(cfg, stt=not args.no_stt, tts=not args.no_tts)
+    models = Models(cfg, tts=not args.no_tts)
     logger.info("Loading models (first run downloads weights)...")
     models.load()
     Handler.models = models

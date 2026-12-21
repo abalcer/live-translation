@@ -17,10 +17,6 @@ import sounddevice as sd
 logger = logging.getLogger("live-translation.audio")
 
 
-def list_devices() -> None:
-    print(sd.query_devices())
-
-
 def find_device_index(name_substr: str, kind: str = "input") -> int:
     """
     Resolve a (partial, case-insensitive) device name to a PortAudio index.
@@ -71,13 +67,6 @@ class PlaybackQueue:
             self._chunks.append(np.array(data, dtype=np.float32, copy=True))
             self._queued += len(data)
 
-    def clear(self) -> None:
-        """Drop all buffered audio (used to cut off playback on a barge-in)."""
-        with self._lock:
-            self._chunks.clear()
-            self._offset = 0
-            self._queued = 0
-
     def read(self, n: int) -> np.ndarray:
         out = np.zeros(n, dtype=np.float32)
         filled = 0
@@ -105,12 +94,10 @@ class AudioCapture:
     """
 
     def __init__(self, device_name: str, sample_rate: int, blocksize: int,
-                 loop: asyncio.AbstractEventLoop, out_queue: "asyncio.Queue[np.ndarray]",
-                 channels: int = 1):
+                 loop: asyncio.AbstractEventLoop, out_queue: "asyncio.Queue[np.ndarray]"):
         self.device_index = find_device_index(device_name, "input")
         self.sample_rate = sample_rate
         self.blocksize = blocksize
-        self.channels = channels
         self._loop = loop
         self._queue = out_queue
         self._stream: Optional[sd.InputStream] = None
@@ -118,9 +105,8 @@ class AudioCapture:
     def _callback(self, indata, frames, time_info, status) -> None:
         if status:
             logger.debug("capture status: %s", status)
-        mono = indata[:, 0].copy() if indata.ndim > 1 else indata.copy()
         try:
-            self._loop.call_soon_threadsafe(self._queue.put_nowait, mono)
+            self._loop.call_soon_threadsafe(self._queue.put_nowait, indata[:, 0].copy())
         except RuntimeError:
             pass  # event loop already closing
 
@@ -129,7 +115,7 @@ class AudioCapture:
             device=self.device_index,
             samplerate=self.sample_rate,
             blocksize=self.blocksize,
-            channels=self.channels,
+            channels=1,
             dtype="float32",
             callback=self._callback,
         )
@@ -151,31 +137,24 @@ class AudioPlayer:
     (or being blocked by) realtime playback.
     """
 
-    def __init__(self, device_name: str, sample_rate: int, blocksize: int,
-                 channels: int = 1):
+    def __init__(self, device_name: str, sample_rate: int, blocksize: int):
         self.device_index = find_device_index(device_name, "output")
         self.sample_rate = sample_rate
         self.blocksize = blocksize
-        self.channels = channels
         self.queue = PlaybackQueue()
         self._stream: Optional[sd.OutputStream] = None
 
     def _callback(self, outdata, frames, time_info, status) -> None:
         if status:
             logger.debug("playback status: %s", status)
-        chunk = self.queue.read(frames)
-        if self.channels == 1:
-            outdata[:, 0] = chunk
-        else:
-            for c in range(self.channels):
-                outdata[:, c] = chunk
+        outdata[:, 0] = self.queue.read(frames)
 
     def start(self) -> None:
         self._stream = sd.OutputStream(
             device=self.device_index,
             samplerate=self.sample_rate,
             blocksize=self.blocksize,
-            channels=self.channels,
+            channels=1,
             dtype="float32",
             callback=self._callback,
         )
@@ -191,10 +170,6 @@ class AudioPlayer:
     def queued_seconds(self) -> float:
         """Audio still waiting to be played (what a new phrase would wait behind)."""
         return self.queue.queued_samples / self.sample_rate
-
-    def clear(self) -> None:
-        """Discard everything still queued for playback (barge-in / interruption)."""
-        self.queue.clear()
 
     def stop(self) -> None:
         if self._stream is not None:
