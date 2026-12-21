@@ -98,6 +98,12 @@ stt:
   # письмо" as English with p(ru) = 0.18. Forced-ru noise mostly turns into
   # "Продолжение следует..." (dropped below); English echo has p(ru) = 0.00.
   min_accept_prob: 0.1
+  # Routes with stt_language (no language filter): drop transcripts Whisper
+  # is unsure of. Laughter/music/noise in a TED clip came out as "You" and
+  # "About." at -0.89 and -1.12; 31 real English phrases scored >= -0.49.
+  # Not applied to detected languages (a real Russian phrase scored -0.71).
+  # null = off.
+  forced_min_avg_logprob: -0.8
   # Transcripts equal to one of these are dropped (a trailing " *" also drops
   # anything that starts with it): whisper-large-v3-turbo hallucinates them
   # on silence/noise with full confidence. Case and punctuation are ignored.

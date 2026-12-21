@@ -51,6 +51,8 @@ class Transcriber:
         self._mlx_whisper = None
         self.accept_languages = set(cfg.stt.get("accept_languages") or [])
         self.min_accept_prob = float(cfg.stt.get("min_accept_prob", 0.1))
+        floor = cfg.stt.get("forced_min_avg_logprob")
+        self.forced_min_avg_logprob = None if floor is None else float(floor)
         # "phrase *" drops anything starting with the phrase (subtitle credits
         # followed by a name); plain entries drop only an exact match.
         phrases = cfg.stt.get("drop_phrases") or []
@@ -76,8 +78,19 @@ class Transcriber:
 
         audio = np.asarray(audio, dtype=np.float32)
         if language:
-            return self._run(audio, language)
-        text, lang = self._run(audio, None)
+            text, lang, logprob = self._run(audio, language)
+            # No language filter with a forced language, so noise, laughter or
+            # music comes out as a short phrase ("You", "About."). Whisper is
+            # unsure of those: avg_logprob -0.9..-1.1 vs >= -0.5 for real
+            # speech. Not used for detected languages: there the language
+            # filter already drops noise, and a real Russian phrase scored -0.71.
+            if (text and self.forced_min_avg_logprob is not None
+                    and logprob < self.forced_min_avg_logprob):
+                logger.info("dropped STT(%s) %r: avg_logprob %.2f < %.2f",
+                            lang, text, logprob, self.forced_min_avg_logprob)
+                return "", lang
+            return text, lang
+        text, lang, _ = self._run(audio, None)
         if self.accept_languages and lang not in self.accept_languages:
             # Speech played through a speaker or with a bad mic is sometimes
             # detected as another language ("Магазин не работал" -> cs, a quiet
@@ -90,7 +103,7 @@ class Transcriber:
             p_best = probs.get(best, 0.0)
             if p_best >= self.min_accept_prob:
                 logger.info("re-transcribing as %s: detected %s, p(%s)=%.2f", best, lang, best, p_best)
-                text, lang = self._run(audio, best)
+                text, lang, _ = self._run(audio, best)
             else:
                 logger.debug("detected %s, best accepted %s p=%.2f < %.2f",
                              lang, best, p_best, self.min_accept_prob)
@@ -99,7 +112,8 @@ class Transcriber:
     def _loaded(self) -> bool:
         return self._mlx_whisper is not None
 
-    def _run(self, audio: np.ndarray, language: Optional[str]) -> Tuple[str, str]:
+    def _run(self, audio: np.ndarray, language: Optional[str]) -> Tuple[str, str, float]:
+        """(text, language, lowest avg_logprob over Whisper's segments)."""
         kwargs = dict(
             path_or_hf_repo=self.model_repo,
             temperature=_TEMPERATURE,
@@ -111,7 +125,8 @@ class Transcriber:
             kwargs["language"] = language
         result = self._mlx_whisper.transcribe(audio, **kwargs)
         text = (result.get("text") or "").strip()
-        return text, result.get("language") or language or ""
+        logprob = min((seg["avg_logprob"] for seg in result.get("segments") or []), default=0.0)
+        return text, result.get("language") or language or "", logprob
 
     def _language_probs(self, audio: np.ndarray) -> Dict[str, float]:
         """Whisper's language distribution for the first 30 s (one encoder pass, ~0.4 s)."""
@@ -176,7 +191,7 @@ class FasterWhisperTranscriber(Transcriber):
     def _loaded(self) -> bool:
         return self._model is not None
 
-    def _run(self, audio: np.ndarray, language: Optional[str]) -> Tuple[str, str]:
+    def _run(self, audio: np.ndarray, language: Optional[str]) -> Tuple[str, str, float]:
         segments, info = self._model.transcribe(
             audio,
             language=language,
@@ -186,10 +201,12 @@ class FasterWhisperTranscriber(Transcriber):
             without_timestamps=True,
             vad_filter=False,           # utterances are already cut by Silero VAD
         )
+        segments = list(segments)  # a generator: decoding happens here
         text = "".join(seg.text for seg in segments).strip()
+        logprob = min((seg.avg_logprob for seg in segments), default=0.0)
         if language is None:
             self._last_probs = dict(info.all_language_probs or [])
-        return text, info.language or language or ""
+        return text, info.language or language or "", logprob
 
     def _language_probs(self, audio: np.ndarray) -> Dict[str, float]:
         # Called by transcribe() right after an auto-detect _run() on the same audio.
