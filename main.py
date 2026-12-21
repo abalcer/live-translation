@@ -31,6 +31,7 @@ import functools
 import logging
 import signal
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List
@@ -42,7 +43,8 @@ from src.remote_client import RemotePipeline
 from src.stt_transcriber import create_transcriber
 from src.translator import Translator
 from src.tts_cloner import WARMUP_TEXT, VoiceCloner
-from src.utils import SAMPLE_RATE, TTS_SAMPLE_RATE, LatencyTracker, load_config, setup_logging
+from src.utils import (SAMPLE_RATE, TTS_SAMPLE_RATE, LatencyTracker, badge, direction_bg, load_config,
+                       setup_logging)
 from src.vad_processor import Utterance, VADProcessor
 from src.voice_converter import VoiceConverter
 
@@ -85,6 +87,10 @@ class Pipeline:
             raise RuntimeError("No enabled routes in config.yaml -> routes")
         self._route_cfg = {r["name"]: r for r in self.routes}
         self._any_speaking = any(r.get("speak", True) for r in self.routes)
+        # Log colour per route, by the language it translates into (the most
+        # common translation.direction_map target unless the route sets target_lang).
+        default_tgt = Counter(cfg.translation.direction_map.values()).most_common(1)[0][0]
+        self._bg = {r["name"]: direction_bg(r.get("target_lang") or default_tgt) for r in self.routes}
 
         qsize = cfg.pipeline.max_queue_size
         self.frame_queues: Dict[str, asyncio.Queue] = {}
@@ -201,6 +207,10 @@ class Pipeline:
             player.stop()
 
     # ---- helpers ------------------------------------------------------------
+    def _tag(self, route: str) -> str:
+        """The route's name as a coloured log badge."""
+        return badge(route, self._bg[route])
+
     def _speak(self, route: str) -> bool:
         return self._route_cfg[route].get("speak", True)
 
@@ -214,10 +224,10 @@ class Pipeline:
         # faster than the translation can be voiced.
         ahead_s = player.queued_seconds
         player.play(audio)
-        logger.info(tracker.report(extra=f'QUEUE {ahead_s:4.1f}s | SPEED {speed:.2f}x | "{text}"'))
+        logger.info(tracker.report(extra=f'QUEUE {ahead_s:4.1f}s | SPEED {speed:.2f}x | "{text}"', bg=self._bg[route]))
         if ahead_s > self.cfg.pipeline.get("queue_warn_s", 8.0):
-            logger.warning("[%s] translation is %.1fs behind - pause briefly to let it catch up",
-                           route, ahead_s)
+            logger.warning("%s translation is %.1fs behind - pause briefly to let it catch up",
+                           self._tag(route), ahead_s)
 
     # ---- local stages -----------------------------------------------------
     async def _vad_stage(self, route: str) -> None:
@@ -233,16 +243,16 @@ class Pipeline:
                     self._stt_executor, self.transcriber.transcribe, utt.audio, forced
                 )
             except Exception:
-                logger.exception("[%s] STT failed on utterance #%d", utt.route, utt.utterance_id)
+                logger.exception("%s STT failed on utterance #%d", self._tag(utt.route), utt.utterance_id)
                 continue
             utt.tracker.mark("stt")
             if not text.strip():
                 continue
             reason = self.transcriber.reject_reason(text, lang, forced=bool(forced))
             if reason:
-                logger.info("[%s] dropped STT(%s) %r: %s", utt.route, lang, text, reason)
+                logger.info("%s dropped STT(%s) %r: %s", self._tag(utt.route), lang, text, reason)
                 continue
-            logger.info("[%s] STT(%s): %s", utt.route, lang, text)
+            logger.info("%s STT(%s): %s", self._tag(utt.route), lang, text)
             await self.stt_out_queue.put(Phrase(utt.route, utt.utterance_id, text, lang, utt.tracker))
 
     async def _translate_stage(self) -> None:
@@ -253,11 +263,11 @@ class Pipeline:
             item.tracker.mark("llm")
             if not translated.strip():
                 continue
-            logger.info("[%s] LLM(%s): %s", item.route, tgt_lang, translated)
+            logger.info("%s LLM(%s): %s", self._tag(item.route), tgt_lang, translated)
             if not self._speak(item.route):
                 # text-only route: the console line above is the deliverable.
                 item.tracker.mark("tts")
-                logger.info(item.tracker.report(extra=f'"{translated}"'))
+                logger.info(item.tracker.report(extra=f'"{translated}"', bg=self._bg[item.route]))
                 continue
             await self.translate_out_queue.put(Phrase(item.route, item.utterance_id, translated,
                                                       tgt_lang, item.tracker))
@@ -274,7 +284,7 @@ class Pipeline:
                     rcfg.get("voice_reference", ""), rcfg.get("voice_reference_text", ""), speed,
                 )
             except Exception:
-                logger.exception("[%s] TTS failed on utterance #%d", item.route, item.utterance_id)
+                logger.exception("%s TTS failed on utterance #%d", self._tag(item.route), item.utterance_id)
                 continue
             item.tracker.mark("tts")
             if self.voice_converter is not None and audio.size:
@@ -282,8 +292,8 @@ class Pipeline:
                     audio = await loop.run_in_executor(self._tts_executor, self.voice_converter.convert, audio)
                 except Exception:
                     # Better to be heard in the plain TTS voice than not at all.
-                    logger.exception("[%s] RVC failed on utterance #%d - playing unconverted TTS",
-                                     item.route, item.utterance_id)
+                    logger.exception("%s RVC failed on utterance #%d - playing unconverted TTS",
+                                     self._tag(item.route), item.utterance_id)
                 item.tracker.mark("vc")
             self._play(item.route, item.tracker, audio, item.text, speed)
 
@@ -312,7 +322,7 @@ class Pipeline:
             try:
                 res = await future
             except Exception:
-                logger.exception("[%s] remote pipeline failed on utterance #%d", utt.route, utt.utterance_id)
+                logger.exception("%s remote pipeline failed on utterance #%d", self._tag(utt.route), utt.utterance_id)
                 continue
             # Stamp the stages backwards from the response with the server's
             # timings: network and waiting for the server land in the STT column.
@@ -328,14 +338,14 @@ class Pipeline:
             if not res.text.strip():
                 continue
             if res.dropped:
-                logger.info("[%s] dropped STT(%s) %r: %s", utt.route, res.lang, res.text, res.dropped)
+                logger.info("%s dropped STT(%s) %r: %s", self._tag(utt.route), res.lang, res.text, res.dropped)
                 continue
-            logger.info("[%s] STT(%s): %s", utt.route, res.lang, res.text)
+            logger.info("%s STT(%s): %s", self._tag(utt.route), res.lang, res.text)
             if not res.translation.strip():
                 continue
-            logger.info("[%s] LLM(%s): %s", utt.route, res.tgt_lang, res.translation)
+            logger.info("%s LLM(%s): %s", self._tag(utt.route), res.tgt_lang, res.translation)
             if not speak:
-                logger.info(utt.tracker.report(extra=f'"{res.translation}"'))
+                logger.info(utt.tracker.report(extra=f'"{res.translation}"', bg=self._bg[utt.route]))
             elif res.audio.size:
                 self._play(utt.route, utt.tracker, res.audio, res.translation, speed)
 

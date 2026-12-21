@@ -60,6 +60,50 @@ def setup_logging(level: str = "INFO") -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+_ansi: Optional[bool] = None
+
+
+def ansi_enabled() -> bool:
+    """
+    Whether stdout takes ANSI colours: a terminal, and NO_COLOR unset. On
+    Windows this also switches the console to VT mode, which the classic
+    console (cmd.exe / PowerShell window) leaves off.
+    """
+    global _ansi
+    if _ansi is None:
+        import os
+        _ansi = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+        if _ansi and sys.platform == "win32":
+            try:
+                import ctypes
+                kernel32 = ctypes.windll.kernel32
+                handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+                mode = ctypes.c_uint32()
+                # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x4
+                _ansi = bool(kernel32.GetConsoleMode(handle, ctypes.byref(mode))
+                             and kernel32.SetConsoleMode(handle, mode.value | 0x4))
+            except Exception:
+                _ansi = False
+    return _ansi
+
+
+# Log badge background per target language, so the two directions are told
+# apart at a glance: -> en is what the remote party hears in your voice,
+# -> uk is the remote party's speech as text for you. Others: magenta.
+DIRECTION_BG = {"en": 44, "uk": 42}  # blue, green
+
+
+def direction_bg(tgt_lang: str) -> int:
+    return DIRECTION_BG.get(tgt_lang, 45)
+
+
+def badge(text: str, bg: int) -> str:
+    """`text` in bold white on ANSI background colour `bg` (40-47), or [text] without colours."""
+    if not ansi_enabled():
+        return f"[{text}]"
+    return f"\033[1;97;{bg}m {text} \033[0m"
+
+
 class LatencyTracker:
     """
     Tracks wall-clock timestamps for the stages a single utterance passes
@@ -100,7 +144,8 @@ class LatencyTracker:
             return float("nan")
         return (self._t[b] - self._t[a]) * 1000.0
 
-    def report(self, extra: str = "") -> str:
+    def report(self, extra: str = "", bg: Optional[int] = None) -> str:
+        """`bg`: show the route#id label as a badge() in that colour."""
         vad_ms = self._delta_ms("created", "vad")
         stt_ms = self._delta_ms("vad", "stt")
         llm_ms = self._delta_ms("stt", "llm")
@@ -116,7 +161,8 @@ class LatencyTracker:
         if last == "vc":
             parts.append(f"VC {self._delta_ms('tts', 'vc'):6.0f}ms")
         parts.append(f"TOTAL {total_ms:6.0f}ms")
-        line = f"[{self.route}#{self.utterance_id}] " + " | ".join(parts)
+        label = f"{self.route}#{self.utterance_id}"
+        line = (badge(label, bg) if bg is not None else f"[{label}]") + " " + " | ".join(parts)
         if extra:
             line += f" | {extra}"
         return line

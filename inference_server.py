@@ -35,7 +35,7 @@ import numpy as np
 from src.stt_transcriber import create_transcriber
 from src.translator import Translator
 from src.tts_cloner import WARMUP_TEXT, VoiceCloner
-from src.utils import SAMPLE_RATE, TTS_SAMPLE_RATE, DotDict, load_config, setup_logging
+from src.utils import SAMPLE_RATE, TTS_SAMPLE_RATE, DotDict, badge, direction_bg, load_config, setup_logging
 from src.voice_converter import VoiceConverter
 
 logger = logging.getLogger("live-translation.server")
@@ -225,9 +225,11 @@ class Handler(BaseHTTPRequestHandler):
                 )
 
         vc = meta["vc_ms"]
-        logger.info("PIPE STT %4.0f | LLM %4.0f | TTS %4.0f | VC %4s ms | %4.1fs -> %4.1fs | %s: %s -> %s",
-                    meta["stt_ms"], meta["llm_ms"], meta["tts_ms"], f"{vc:.0f}" if vc is not None else "-",
-                    audio.size / SAMPLE_RATE, out.size / TTS_SAMPLE_RATE, lang, text,
+        tgt = meta["tgt_lang"] or params.get("target_lang") or m.translator.target_lang(lang)
+        direction = badge(f"{(lang or '??').upper()}→{tgt.upper()}", direction_bg(tgt))
+        logger.info("%s STT %4.0f | LLM %4.0f | TTS %4.0f | VC %4s ms | %4.1fs -> %4.1fs | %s -> %s",
+                    direction, meta["stt_ms"], meta["llm_ms"], meta["tts_ms"], f"{vc:.0f}" if vc is not None else "-",
+                    audio.size / SAMPLE_RATE, out.size / TTS_SAMPLE_RATE, text,
                     f"[dropped: {reason}]" if reason else meta["translation"])
         header = json.dumps(meta, ensure_ascii=False).encode("utf-8")
         payload = struct.pack("<I", len(header)) + header + np.ascontiguousarray(out, dtype="<f4").tobytes()
