@@ -133,6 +133,7 @@ class Pipeline:
             self.remote.load(speaking=self._any_speaking)  # the server warmed up at startup
             return
         logger.info("Loading models (first run can take a while - downloading weights)...")
+        self.translator.warmup()
         self.transcriber.load()
         if self.voice_cloner is not None:
             self.voice_cloner.load()

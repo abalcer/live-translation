@@ -80,6 +80,9 @@ class Models:
         self.reference_dir = (_ROOT / _REFERENCE_DIR).resolve()
 
     def load(self) -> None:
+        # Ollama first, while the GPU is still empty, so the LLM gets all the
+        # VRAM it needs instead of spilling layers to the CPU.
+        self.translator.warmup()
         self.transcriber.load()
         if self.voice_cloner is not None:
             self.voice_cloner.load()

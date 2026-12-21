@@ -240,6 +240,10 @@ server:
       forced_min_avg_logprob: -0.5
     translation:
       endpoint: "http://localhost:11434/api/generate"   # Ollama on the same PC
+      # Keep the model in VRAM for good (it is loaded at server start): with
+      # 30m it was unloaded between calls and the first phrase waited ~20 s.
+      # Free the VRAM by hand with `ollama stop <model>`.
+      keep_alive: -1
     tts:
       device: "cuda"
       voice_conversion:
