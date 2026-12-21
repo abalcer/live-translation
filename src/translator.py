@@ -187,19 +187,21 @@ class Translator:
         resp.raise_for_status()
         return clean_response(resp.json().get("response"))
 
-    def warmup(self) -> None:
+    def warmup(self, log_failure: bool = True) -> bool:
         """
-        Make Ollama load the model now instead of on the first phrase (~20 s
-        for a 12B model). No conversation context is recorded.
+        Make Ollama load the model now instead of on the first phrase (10-20 s
+        for a 12B model). No conversation context is recorded. True on success.
         """
         t0 = time.perf_counter()
         try:
             system, prompt = self._build_prompt("Привет.", "ru", "en")
             self._call_ollama(system, prompt)
         except requests.RequestException as exc:
-            logger.warning("Translation warm-up failed (%s): %s", self.endpoint, exc)
-            return
+            if log_failure:
+                logger.warning("Translation warm-up failed (%s): %s", self.endpoint, exc)
+            return False
         logger.info("Translation model ready: %s (%.1f s)", self.model, time.perf_counter() - t0)
+        return True
 
     async def translate(self, text: str, src_lang: str,
                         tgt_lang: Optional[str] = None) -> Tuple[str, str]:

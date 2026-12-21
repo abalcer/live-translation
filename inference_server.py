@@ -82,7 +82,10 @@ class Models:
     def load(self) -> None:
         # Ollama first, while the GPU is still empty, so the LLM gets all the
         # VRAM it needs instead of spilling layers to the CPU.
-        self.translator.warmup()
+        if not self.translator.warmup():
+            # Ollama may start after the server (it refused the connection at
+            # startup once and the first phrase then waited 9.6 s for the load).
+            threading.Thread(target=self._warmup_translation_later, name="llm-warmup", daemon=True).start()
         self.transcriber.load()
         if self.voice_cloner is not None:
             self.voice_cloner.load()
@@ -93,6 +96,12 @@ class Models:
                     # The worker's own warm-up uses a test tone; the first real
                     # speech still took ~2.5 s (vs ~0.2 s after) on CUDA.
                     self.voice_converter.convert(speech)
+
+    def _warmup_translation_later(self, interval_s: float = 5.0) -> None:
+        """Retry the translation warm-up until Ollama answers."""
+        logger.info("Retrying the translation warm-up every %.0f s until Ollama is up", interval_s)
+        while not self.translator.warmup(log_failure=False):
+            time.sleep(interval_s)
 
     def _warmup_tts(self) -> Optional[np.ndarray]:
         """Pay the first-call cost (CUDA kernels, reference preprocessing) before serving."""

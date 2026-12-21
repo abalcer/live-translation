@@ -56,7 +56,8 @@ def setup_logging(level: str = "INFO") -> None:
         stream=sys.stdout,
     )
     # Silence noisy third-party loggers so pipeline logs stay readable.
-    for noisy in ("urllib3", "httpx", "httpx2", "huggingface_hub", "numba", "TTS", "matplotlib"):
+    for noisy in ("urllib3", "httpx", "httpx2", "huggingface_hub", "numba", "TTS", "matplotlib",
+                  "faster_whisper"):  # "Processing audio with duration ..." on every utterance
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
